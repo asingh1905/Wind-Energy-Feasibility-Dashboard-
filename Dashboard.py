@@ -1,566 +1,339 @@
-import streamlit as st
-import pandas as pd
+from __future__ import annotations
+
+import calendar
+import sys
+from pathlib import Path
+
 import numpy as np
-import plotly.express as px
+import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
-from datetime import datetime, timedelta
-import sys
-import os
-from typing import Dict, List, Tuple, Any
-from utils.data_loader import load_wind_data
+import streamlit as st
 
+ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-# Add utils to path
-sys.path.append(os.path.dirname(os.path.abspath(__file__)))
-
-# Configure page with enhanced settings
-st.set_page_config(
-    page_title=" Wind Energy Feasibility Dashboard",
-    layout="wide",
-    initial_sidebar_state="expanded",
-    menu_items={
-        'Get Help': 'https://github.com/your-repo/wind-energy-dashboard',
-        'Report a Bug': 'https://github.com/your-repo/wind-energy-dashboard/issues',
-        'About': "# Wind Energy Feasibility Dashboard\nProfessional wind resource assessment platform powered by NASA POWER data."
-    }
+from utils import ui
+from utils.data_loader import (
+    RESOURCE_ORDER,
+    get_available_heights,
+    get_data_quality,
 )
 
-# Custom CSS for enhanced styling
-st.markdown("""
-<style>
-    .main-header {
-        font-size: 3.5rem;
-        font-weight: 700;
-        text-align: center;
-        margin-bottom: 1rem;
-    }
-    
-    .subtitle {
-        font-size: 1rem;
-        color: #666;
-        text-align: center;
-        margin-bottom: 2rem;
-    }
-    
-    .metric-card {
-        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-        padding: 1.5rem;
-        border-radius: 15px;
-        color: white;
-        box-shadow: 0 8px 25px rgba(102, 126, 234, 0.3);
-        transition: transform 0.3s ease;
-    }
-    
-    .metric-card:hover {
-        transform: translateY(-5px);
-    }
-    
-.insight-card {
-    background: #28a745; /* green accent background */
-    padding: 1rem;
-    border-radius: 8px;
-    margin: 1rem 0;
-    color: white; /* white text */
-}
-    .warning-card {
-        background: #fff3cd;
-        border-left: 4px solid #ffc107;
-        padding: 1rem;
-        border-radius: 8px;
-        margin: 1rem 0;
-    }
-    
-.feature-card {
-    background: #1a1a1a;       /* dark black/gray background for contrast */
-    color: #f0f0f0;           /* light text color for readability */
-    border-radius: 15px;
-    padding: 1.5rem;
-    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.7);
-    border: 1px solid #333;   /* subtle border for definition */
-    transition: transform 0.3s ease, box-shadow 0.3s ease;
-}
+ui.configure_page("Overview", "🌬️")
+df = ui.load_data_or_stop()
+quality = get_data_quality(df)
+heights = get_available_heights(df)
 
-    .feature-card:hover {
-        transform: translateY(-3px);
-        box-shadow: 0 8px 25px rgba(0,0,0,0.15);
-    }
-</style>
-""", unsafe_allow_html=True)
+if df.empty or not heights:
+    st.error("No usable wind observations were found in the dataset.")
+    st.stop()
 
-def create_top_cities_chart(df: pd.DataFrame, metric: str = 'wind_speed_10m', top_n: int = 10):
-    """Create top cities ranking chart."""
-    city_stats = df.groupby('location').agg({
-        metric: ['mean', 'std', 'max'],
-        'wind_power_density_10m': 'mean',
-        'turbine_operational_10m': lambda x: (x == 'Operating').mean() * 100
-    }).round(2)
-    
-    city_stats.columns = ['avg_wind_speed', 'wind_std', 'max_wind_speed', 'avg_power_density', 'operational_pct']
-    city_stats = city_stats.reset_index().nlargest(top_n, 'avg_wind_speed')
-    
-    fig = go.Figure()
-    
-    # Add average wind speed bars
-    fig.add_trace(go.Bar(
-        x=city_stats['location'],
-        y=city_stats['avg_wind_speed'],
-        name='Avg Wind Speed',
-        marker_color='lightblue',
-        yaxis='y',
-        hovertemplate='<b>%{x}</b><br>Avg Speed: %{y:.2f} m/s<extra></extra>'
-    ))
-    
-    # Add power density line
-    fig.add_trace(go.Scatter(
-        x=city_stats['location'],
-        y=city_stats['avg_power_density'],
-        mode='lines+markers',
-        name='Power Density',
-        line=dict(color='red', width=3),
-        yaxis='y2',
-        hovertemplate='<b>%{x}</b><br>Power Density: %{y:.2f} W/m²<extra></extra>'
-    ))
-    
-    fig.update_layout(
-        title=f"Top {top_n} Cities by Wind Resource Quality",
-        xaxis_title="Cities",
-        yaxis=dict(title="Wind Speed (m/s)", side="left"),
-        yaxis2=dict(title="Power Density (W/m²)", side="right", overlaying="y"),
-        hovermode='x unified',
-        height=500
+with st.sidebar:
+    st.markdown("### Overview controls")
+    selected_height = st.selectbox(
+        "Wind speed measurement height",
+        heights,
+        index=heights.index("50m") if "50m" in heights else 0,
+        key="home_height",
+        help="50 m is closest to the hub heights commonly used in this dashboard.",
     )
-    
-    return fig
-
-def create_seasonal_heatmap(df: pd.DataFrame):
-    """Create seasonal wind pattern heatmap."""
-    seasonal_data = df.groupby(['location', 'season'])['wind_speed_10m'].mean().reset_index()
-    pivot_data = seasonal_data.pivot(index='location', columns='season', values='wind_speed_10m')
-    
-    fig = px.imshow(
-        pivot_data.values,
-        x=pivot_data.columns,
-        y=pivot_data.index,
-        aspect="auto",
-        color_continuous_scale="Viridis",
-        title="Seasonal Wind Speed Patterns Across Cities"
+    top_n = st.slider("Locations shown in ranking", 5, 20, 10, key="home_top_n")
+    st.divider()
+    st.caption(
+        "Data source: NASA POWER daily point data, processed for Indian locations. "
+        "Use the page links below the charts to explore the full dataset."
     )
-    
-    fig.update_xaxes(title="Season")
-    fig.update_yaxes(title="Cities")
-    fig.update_coloraxes(colorbar_title="Wind Speed (m/s)")
-    
-    return fig
 
-def create_resource_distribution_pie(df: pd.DataFrame):
-    """Create wind resource class distribution pie chart."""
-    resource_counts = df['wind_resource_class_10m'].value_counts()
-    
-    colors = {
-        'Poor': '#ff6b6b',
-        'Marginal': '#ffa500', 
-        'Fair': '#ffeb3b',
-        'Good': '#4caf50',
-        'Excellent': '#2196f3',
-        'Outstanding': '#9c27b0'
-    }
-    
-    fig = px.pie(
-        values=resource_counts.values,
-        names=resource_counts.index,
-        title="Overall Wind Resource Distribution",
-        color=resource_counts.index,
-        color_discrete_map=colors
-    )
-    
-    fig.update_traces(textposition='inside', textinfo='percent+label')
-    
-    return fig
+speed_col = f"wind_speed_{selected_height}"
+speed_series = pd.to_numeric(df[speed_col], errors="coerce")
+wpd_col = f"wind_power_density_{selected_height}"
+if wpd_col in df.columns:
+    wpd_series = pd.to_numeric(df[wpd_col], errors="coerce")
+else:
+    wpd_series = 0.5 * df["air_density"] * speed_series ** 3
 
-def create_monthly_trend_chart(df: pd.DataFrame):
-    """Create monthly wind trend analysis."""
-    monthly_stats = df.groupby('month').agg({
-        'wind_speed_10m': ['mean', 'std'],
-        'wind_power_density_10m': 'mean',
-        'temperature_2m': 'mean'
-    }).round(2)
-    
-    monthly_stats.columns = ['avg_wind_speed', 'wind_std', 'avg_power_density', 'avg_temperature']
-    monthly_stats = monthly_stats.reset_index()
-    monthly_stats['month_name'] = pd.to_datetime(monthly_stats['month'], format='%m').dt.strftime('%B')
-    
-    fig = make_subplots(
-        rows=2, cols=2,
-        subplot_titles=('Monthly Wind Speed', 'Power Density', 'Temperature Correlation', 'Wind Variability'),
-        specs=[[{"secondary_y": True}, {"secondary_y": False}],
-               [{"secondary_y": False}, {"secondary_y": False}]]
-    )
-    
-    # Wind speed trend
-    fig.add_trace(
-        go.Scatter(x=monthly_stats['month_name'], y=monthly_stats['avg_wind_speed'],
-                  mode='lines+markers', name='Wind Speed', line=dict(color='blue')),
-        row=1, col=1
-    )
-    
-    # Power density
-    fig.add_trace(
-        go.Bar(x=monthly_stats['month_name'], y=monthly_stats['avg_power_density'],
-               name='Power Density', marker_color='orange'),
-        row=1, col=2
-    )
-    
-    # Temperature correlation
-    fig.add_trace(
-        go.Scatter(x=monthly_stats['avg_temperature'], y=monthly_stats['avg_wind_speed'],
-                  mode='markers', name='Temp vs Wind', marker=dict(size=10, color='green')),
-        row=2, col=1
-    )
-    
-    # Wind variability
-    fig.add_trace(
-        go.Scatter(x=monthly_stats['month_name'], y=monthly_stats['wind_std'],
-                  mode='lines+markers', name='Wind Std Dev', line=dict(color='red')),
-        row=2, col=2
-    )
-    
-    fig.update_layout(height=800, showlegend=True, title_text="Comprehensive Monthly Analysis")
-    
-    return fig
+ui.hero(
+    "Wind energy feasibility dashboard",
+    (
+        f"Explore wind resources across {quality['cities']} Indian locations using "
+        f"{quality['rows']:,} daily observations from NASA POWER "
+        f"({quality['start']:%d %b %Y} – {quality['end']:%d %b %Y}). Compare locations, "
+        "estimate wind-farm output, and inspect statistical forecasts."
+    ),
+    "NASA POWER · Daily wind resource data",
+)
 
-def calculate_insights(df: pd.DataFrame) -> Dict[str, Any]:
-    """Calculate key insights and recommendations."""
-    insights = {}
-    
-    # Best performing city
-    city_performance = df.groupby('location').agg({
-        'wind_speed_10m': 'mean',
-        'wind_power_density_10m': 'mean',
-        'turbine_operational_10m': lambda x: (x == 'Operating').mean()
-    }).round(2)
-    
-    best_city = city_performance.loc[city_performance['wind_speed_10m'].idxmax()]
-    insights['best_city'] = {
-        'name': city_performance['wind_speed_10m'].idxmax(),
-        'wind_speed': best_city['wind_speed_10m'],
-        'power_density': best_city['wind_power_density_10m'],
-        'operational_rate': best_city['turbine_operational_10m']
-    }
-    
-    # Seasonal patterns
-    seasonal_performance = df.groupby('season')['wind_speed_10m'].mean()
-    insights['best_season'] = seasonal_performance.idxmax()
-    insights['seasonal_variation'] = seasonal_performance.max() - seasonal_performance.min()
-    
-    # Overall statistics
-    insights['total_cities'] = df['location'].nunique()
-    insights['data_points'] = len(df)
-    insights['avg_wind_speed'] = df['wind_speed_10m'].mean()
-    insights['excellent_sites'] = (df['wind_resource_class_10m'] == 'Excellent').sum()
-    
-    # Capacity factor estimation (simplified)
-    insights['avg_capacity_factor'] = min(df['wind_speed_10m'].mean() / 12 * 100, 60)  # Simplified calculation
-    
-    return insights
+mean_speed = float(speed_series.mean())
+mean_wpd = float(wpd_series.mean())
+ui.metric_cards(
+    [
+        {"label": "Locations", "value": f"{quality['cities']:,}", "help": "Unique locations in the dataset."},
+        {"label": "Daily records", "value": f"{quality['rows']:,}", "help": "Validated location-date rows loaded after cleaning."},
+        {"label": "Coverage", "value": f"{quality['start']:%Y}–{quality['end']:%Y}", "help": f"{quality['start']:%d %b %Y} to {quality['end']:%d %b %Y}."},
+        {"label": f"Mean wind speed ({selected_height})", "value": f"{mean_speed:.2f} m/s", "help": "Arithmetic mean of daily mean wind speed across all loaded records."},
+    ]
+)
+ui.caption(
+    f"Mean power density at {selected_height}: {mean_wpd:.1f} W/m² · "
+    f"completeness: {quality['completeness_pct']:.2f}% · "
+    f"{quality['duplicates']} duplicate location-date rows · "
+    f"{quality['short_cities']} locations have fewer than 365 daily records "
+    f"(per-location coverage {quality['min_rows_per_city']}–{quality['max_rows_per_city']} days)."
+)
 
-def create_performance_gauge(value: float, title: str, max_value: float = 100):
-    """Create performance gauge chart."""
-    fig = go.Figure(go.Indicator(
-        mode = "gauge+number+delta",
-        value = value,
-        domain = {'x': [0, 1], 'y': [0, 1]},
-        title = {'text': title},
-        delta = {'reference': max_value * 0.7},
-        gauge = {
-            'axis': {'range': [None, max_value]},
-            'bar': {'color': "darkblue"},
-            'steps': [
-                {'range': [0, max_value * 0.3], 'color': "lightgray"},
-                {'range': [max_value * 0.3, max_value * 0.7], 'color': "gray"},
-                {'range': [max_value * 0.7, max_value], 'color': "lightgreen"}
-            ],
-            'threshold': {
-                'line': {'color': "red", 'width': 4},
-                'thickness': 0.75,
-                'value': max_value * 0.9
-            }
-        }
-    ))
-    
-    fig.update_layout(height=300)
-    return fig
+city_stats = (
+    df.groupby("location", observed=True)
+    .agg(avg_speed=(speed_col, "mean"), records=("date", "size"))
+    .reset_index()
+)
+if wpd_col in df.columns:
+    city_stats["avg_wpd"] = (
+        df.groupby("location", observed=True)[wpd_col].mean().reindex(city_stats["location"]).to_numpy()
+    )
+else:
+    city_stats["avg_wpd"] = (
+        wpd_series.groupby(df["location"], observed=True).mean().reindex(city_stats["location"]).to_numpy()
+    )
 
-def main():
-    """Main dashboard application."""
-    
-    # Header with enhanced styling
-    st.markdown('<h1 class="main-header"> Wind Energy Feasibility Dashboard</h1>', unsafe_allow_html=True)
-    st.markdown('<p class="subtitle">Advanced Wind Resource Assessment & Site Selection Platform</p>', unsafe_allow_html=True)
-    
-    # Load data
-    with st.spinner(" Loading comprehensive wind data..."):
-        df = load_wind_data()
-    
-    if df.empty:
-        st.error(" Unable to load wind data. Please check your data files and try again.")
-        return
-    
-    # Calculate insights
-    insights = calculate_insights(df)
-    
-    # Key Performance Indicators
-    st.markdown("##  **Key Performance Dashboard**")
-    
-    col1, col2, col3, col4= st.columns(4)
-    
-    with col1:
-        st.markdown(
-            f"""<div class="metric-card">
-                <h3> Cities Analyzed</h3>
-                <h2>{insights['total_cities']}</h2>
-                <p>Comprehensive Coverage</p>
-            </div>""", 
-            unsafe_allow_html=True
-        )
-    
-    with col2:
-        st.markdown(
-            f"""<div class="metric-card">
-                <h3> Avg Wind Speed</h3>
-                <h2>{insights['avg_wind_speed']:.1f} m/s</h2>
-                <p>Overall Performance</p>
-            </div>""", 
-            unsafe_allow_html=True
-        )
-    
-    
-    with col3:
-        st.markdown(
-            f"""<div class="metric-card">
-                <h3> Data Points</h3>
-                <h2>{insights['data_points']:,}</h2>
-                <p>11+ Years History</p>
-            </div>""", 
-            unsafe_allow_html=True
-        )
-    
-    with col4:
-        st.markdown(
-            f"""<div class="metric-card">
-                <h3> Excellent Sites</h3>
-                <h2>{insights['excellent_sites']:,}</h2>
-                <p>High-Quality Days</p>
-            </div>""", 
-            unsafe_allow_html=True
-        )
-    
-    # Smart Insights Section
-    st.markdown("---")
-    st.markdown("## **Insights**")
-    
-    col1, col2 = st.columns(2)
-    
-    with col1:
-        st.markdown(
-            f"""<div class="insight-card">
-                <h4> Top Performing Location</h4>
-                <p><strong>{insights['best_city']['name']}</strong> leads with an average wind speed of 
-                <strong>{insights['best_city']['wind_speed']:.2f} m/s.</strong> 
-            </div>""", 
-            unsafe_allow_html=True
-        )
-    
-    with col2:
-        st.markdown(
-            f"""<div class="insight-card">
-                <h4> Optimal Season</h4>
-                <p><strong>{insights['best_season']}</strong> shows the highest wind resource potential with 
-                a seasonal variation of <strong>{insights['seasonal_variation']:.2f} m/s</strong> across the year.</p>
-            </div>""", 
-            unsafe_allow_html=True
-        )
-    
-    # Interactive Visualization Dashboard
-    st.markdown("---")
-    st.markdown("##  Analytics Dashboard")
-    
-    # Create tabs for different analysis views
-    tab1, tab2, tab3, tab4 = st.tabs([" Site Ranking", " Seasonal Analysis", " Resource Distribution", " Trend Analysis"])
-    
-    with tab1:
-        st.markdown("### Top Wind Energy Sites")
-        
-        top_cities_chart = create_top_cities_chart(df, top_n=15)
-        st.plotly_chart(top_cities_chart, use_container_width=True)
-        
+windiest = city_stats.loc[city_stats["avg_speed"].idxmax()]
+season_means = (
+    df.groupby("season", observed=True)[speed_col]
+    .mean()
+    .reindex([s for s in ui.SEASON_ORDER if s in df["season"].dropna().unique()])
+    .dropna()
+)
+strongest_season = season_means.idxmax() if not season_means.empty else "—"
+strongest_season_value = float(season_means.max()) if not season_means.empty else float("nan")
 
-    with tab2:
-        st.markdown("### Seasonal Wind Resource Patterns")
-        
-        col1, col2 = st.columns([2, 1])
-        
-        with col1:
-            seasonal_heatmap = create_seasonal_heatmap(df)
-            st.plotly_chart(seasonal_heatmap, use_container_width=True)
-        
-        with col2:
-            # Seasonal statistics
-            seasonal_stats = df.groupby('season')['wind_speed_10m'].agg(['mean', 'std', 'max']).round(2)
-            st.markdown("#### Seasonal Statistics")
-            st.dataframe(seasonal_stats, use_container_width=True)
-    
-    with tab3:
-        st.markdown("### Wind Resource Classification")
-        
-        col1, col2 = st.columns([1, 1])
-        
-        with col1:
-            resource_pie = create_resource_distribution_pie(df)
-            st.plotly_chart(resource_pie, use_container_width=True)
-        
-        with col2:
-            # Resource class explanation
-            st.markdown("""
-            #### Wind Resource Classes
-            
-            - **🔴 Poor**: < 3 m/s - Not suitable
-            - **🟠 Marginal**: 3-5 m/s - Limited potential
-            - **🟡 Fair**: 5-6 m/s - Moderate potential
-            - **🟢 Good**: 6-7 m/s - Good potential
-            - **🔵 Excellent**: 7-8 m/s - High potential
-            - **🟣 Outstanding**: > 8 m/s - Exceptional
-            """)
-    
-    with tab4:
-        st.markdown("### Comprehensive Trend Analysis")
-        monthly_trends = create_monthly_trend_chart(df)
-        st.plotly_chart(monthly_trends, use_container_width=True)
-    
-    # Advanced Features Section
-    st.markdown("---")
-    st.markdown("## **Advanced Features & Navigation**")
-    
-    col1, col2, col3 = st.columns(3)
-    
-    with col1:
-        st.markdown(
-            """<div class="feature-card">
-                <h4>Wind Analytics</h4>
-                <p>Comprehensive wind speed analysis with multi-city comparisons, seasonal patterns, and statistical summaries.</p>
-                <ul>
-                    <li>Time series analysis</li>
-                    <li>Wind rose diagrams</li>
-                    <li>Statistical comparisons</li>
-                    <li>Export capabilities</li>
-                </ul>
-            </div>""", 
-            unsafe_allow_html=True
+class_col = f"wind_resource_class_{selected_height}"
+if class_col not in df.columns:
+    class_col = "wind_resource_class_50m" if "wind_resource_class_50m" in df.columns else "wind_resource_class_10m"
+class_counts = df[class_col].dropna().value_counts().reindex(RESOURCE_ORDER).fillna(0).astype(int)
+fair_or_better = class_counts[["Fair", "Good", "Excellent", "Outstanding"]].sum()
+fair_share = fair_or_better / max(1, int(class_counts.sum())) * 100
+
+ui.section_title("Key findings from the loaded data")
+ui.metric_cards(
+    [
+        {
+            "label": f"Windiest location ({selected_height})",
+            "value": str(windiest["location"]),
+            "help": f"Mean wind speed: {windiest['avg_speed']:.2f} m/s · mean power density: {windiest['avg_wpd']:.1f} W/m² · {int(windiest['records']):,} daily records.",
+        },
+        {
+            "label": f"Strongest season ({selected_height})",
+            "value": str(strongest_season),
+            "help": f"Seasonal mean wind speed: {strongest_season_value:.2f} m/s across all loaded records at this height.",
+        },
+        {
+            "label": "Fair-or-better days",
+            "value": f"{fair_share:.1f}%",
+            "help": f"Share of daily records classified Fair, Good, Excellent or Outstanding using {class_col}.",
+        },
+    ]
+)
+
+ranking = city_stats.nlargest(top_n, "avg_speed").sort_values("avg_speed")
+fig_rank = go.Figure(
+    go.Bar(
+        x=ranking["avg_speed"],
+        y=ranking["location"],
+        orientation="h",
+        marker=dict(
+            color=ui.sequential_colors(ranking["avg_wpd"]),
+            line=dict(width=0),
+        ),
+        text=[f"{v:.2f} m/s" for v in ranking["avg_speed"]],
+        textposition="outside",
+        cliponaxis=False,
+        hovertemplate="%{y}<br>Mean wind speed: %{x:.2f} m/s<br>Mean power density: %{customdata:.1f} W/m²<extra></extra>",
+        customdata=ranking["avg_wpd"],
+        name=f"Mean speed at {selected_height}",
+    )
+)
+fig_rank.update_layout(
+    xaxis_title=f"Mean wind speed at {selected_height} (m/s)",
+    xaxis=dict(range=[0, float(ranking["avg_speed"].max()) * 1.22]),
+)
+ui.style_figure(fig_rank, height=max(340, top_n * 32 + 120), legend=False, hovermode="closest")
+fig_rank.update_yaxes(automargin=True)
+fig_rank.update_layout(margin=dict(l=10, r=24, t=20, b=30))
+ui.section_title(f"Windiest locations · average speed at {selected_height}")
+ui.plotly_chart(fig_rank, key="home_ranking")
+ui.caption(
+    f"Ranked by mean daily wind speed across the loaded record. Bar colour follows mean wind power density at {selected_height} "
+    "(teal = lower → yellow = higher); hover for exact values."
+)
+
+left_col, right_col = st.columns([1.05, 1.0], gap="large")
+
+with left_col:
+    ui.section_title("Resource class distribution")
+    non_zero = class_counts[class_counts > 0]
+    if non_zero.empty:
+        st.info("No resource class values are available for this dataset.")
+    else:
+        colors = [ui.RESOURCE_COLORS.get(label, ui.PALETTE["slate"]) for label in non_zero.index]
+        fig_pie = go.Figure(
+            go.Pie(
+                labels=non_zero.index.tolist(),
+                values=non_zero.values.tolist(),
+                hole=0.62,
+                sort=False,
+                direction="clockwise",
+                marker=dict(colors=colors, line=dict(color="#0b1120", width=2)),
+                textinfo="percent",
+                textfont=dict(color="#f8fafc", size=12),
+                hovertemplate="%{label}<br>%{value:,} daily records (%{percent})<extra></extra>",
+            )
         )
-    
-    with col2:
-        st.markdown(
-            """<div class="feature-card">
-                <h4>⚡ Energy Production</h4>
-                <p>Advanced energy yield calculations with turbine modeling and economic analysis.</p>
-                <ul>
-                    <li>Turbine selection tools</li>
-                    <li>Capacity factor calculations</li>
-                    <li>Annual energy production</li>
-                    <li>Economic feasibility</li>
-                </ul>
-            </div>""", 
-            unsafe_allow_html=True
+        fig_pie.update_layout(
+            annotations=[
+                dict(
+                    text=f"{int(non_zero.sum()):,}<br><span style='font-size:12px'>daily records</span>",
+                    x=0.5,
+                    y=0.5,
+                    showarrow=False,
+                    font=dict(size=15, color="#e2e8f0"),
+                )
+            ]
         )
-    
-    with col3:
-        st.markdown(
-            """<div class="feature-card">
-                <h4>SARIMA Forecasting</h4>
-                <p>Predictive wind resource modeling using advanced statistical methods.</p>
-                <ul>
-                    <li>Time series forecasting</li>
-                    <li>Seasonal decomposition</li>
-                    <li>Trend prediction</li>
-                    <li>Confidence intervals</li>
-                </ul>
-            </div>""", 
-            unsafe_allow_html=True
+        ui.style_figure(fig_pie, height=360, legend=True, hovermode="closest")
+        fig_pie.update_layout(
+            legend=dict(orientation="v", x=1.02, y=0.5, bgcolor="rgba(0,0,0,0)"),
+            margin=dict(l=10, r=20, t=20, b=10),
         )
-  
-    # Data Quality & Methodology
-    st.markdown("---")
-    st.markdown("## **Data & Methodology**")
-    
-    with st.expander("Data Sources & Quality Metrics"):
-        col1, col2 = st.columns(2)
-        
-        with col1:
-            st.markdown("""
-            #### Data Sources
-            - **NASA POWER**: Satellite-derived meteorological data
-            - **Coverage**: 32+ Indian cities, 11+ years
-            - **Parameters**: 25+ wind and weather variables
-            - **Resolution**: Daily measurements
-            - **Quality**: Validated and bias-corrected
-            """)
-        
-        with col2:
-            data_quality_metrics = {
-                'Data Completeness': 99.2,
-                'Validation Accuracy': 94.8,
-                'Temporal Coverage': 98.5,
-                'Spatial Coverage': 96.1
-            }
-            
-            for metric, value in data_quality_metrics.items():
-                st.metric(metric, f"{value}%")
-    
-    with st.expander("Methodology & Calculations"):
-        st.markdown("""
-        #### Wind Resource Assessment
-        
-        **Power Density Calculation**:
-        
-        Power Density = 0.5 × ρ × V³
-        Where: ρ = air density, V = wind speed
-        ```
-        
-        **Capacity Factor Estimation**:
-        ```
-        CF = (AEP / (Rated Power × 8760)) × 100%
-        
-        
-        **Wind Resource Classification**:
-        - Based on IEC 61400-1 standards
-        - Considers mean wind speed and turbulence intensity
-        - Validated against ground measurements
-        
-        **Statistical Methods**:
-        - Weibull distribution fitting
-        - Seasonal decomposition
-        - SARIMA modeling for forecasting
-        """)
-    
-    # Footer
-    st.markdown("---")
+        ui.plotly_chart(fig_pie, key="home_resource_mix")
+        source_note = (
+            f"Resource classes are taken from `{class_col}`."
+            if class_col == f"wind_resource_class_{selected_height}"
+            else f"Resource classes are defined for 10 m and 50 m only; showing `{class_col}` for the {selected_height} selection."
+        )
+        ui.caption(source_note + " Thresholds are listed in the methodology section below.")
+
+with right_col:
+    ui.section_title("Average monthly pattern")
+    monthly = df.groupby("month", observed=True).agg(avg_speed=(speed_col, "mean"))
+    if wpd_col in df.columns:
+        monthly["avg_wpd"] = df.groupby("month", observed=True)[wpd_col].mean()
+    else:
+        monthly["avg_wpd"] = wpd_series.groupby(df["month"], observed=True).mean()
+    monthly = monthly.reindex(range(1, 13)).reset_index()
+    monthly["month_label"] = [calendar.month_abbr[int(m)] for m in monthly["month"]]
+
+    fig_month = make_subplots(specs=[[{"secondary_y": True}]])
+    fig_month.add_trace(
+        go.Bar(
+            x=monthly["month_label"],
+            y=monthly["avg_wpd"],
+            name="Mean power density (W/m²)",
+            marker=dict(color="rgba(245, 158, 11, 0.72)", line=dict(width=0)),
+            hovertemplate="%{x}: %{y:.1f} W/m²<extra></extra>",
+        ),
+        secondary_y=True,
+    )
+    fig_month.add_trace(
+        go.Scatter(
+            x=monthly["month_label"],
+            y=monthly["avg_speed"],
+            name=f"Mean wind speed at {selected_height} (m/s)",
+            mode="lines+markers",
+            line=dict(color=ui.PALETTE["teal"], width=2.6),
+            marker=dict(size=6),
+            hovertemplate="%{x}: %{y:.2f} m/s<extra></extra>",
+        ),
+        secondary_y=False,
+    )
+    fig_month.update_yaxes(title_text=f"Wind speed at {selected_height} (m/s)", secondary_y=False)
+    fig_month.update_yaxes(title_text="Power density (W/m²)", secondary_y=True, showgrid=False)
+    fig_month.update_xaxes(title_text="Month")
+    ui.style_figure(fig_month, height=360, legend=True, hovermode="x unified")
+    fig_month.update_yaxes(title_text=f"Wind speed at {selected_height} (m/s)", secondary_y=False)
+    fig_month.update_yaxes(title_text="Power density (W/m²)", secondary_y=True, showgrid=False)
+    ui.plotly_chart(fig_month, key="home_monthly_pattern")
+    ui.caption("Monthly averages across all loaded years. These describe the historical record, not a forecast.")
+
+heatmap_cities = city_stats.nlargest(min(15, len(city_stats)), "avg_wpd")["location"].tolist()
+season_subset = df[df["location"].isin(heatmap_cities)]
+season_order = [s for s in ui.SEASON_ORDER if s in season_subset["season"].dropna().unique()]
+if season_order:
+    pivot = (
+        season_subset.pivot_table(
+            index="location", columns="season", values=speed_col, aggfunc="mean"
+        )
+        .reindex(index=heatmap_cities, columns=season_order)
+    )
+    fig_heat = go.Figure(
+        go.Heatmap(
+            z=pivot.to_numpy(),
+            x=pivot.columns.tolist(),
+            y=pivot.index.tolist(),
+            colorscale=[[0.0, "#0b1120"], [0.45, "#115e59"], [1.0, "#2dd4bf"]],
+            colorbar=dict(title=dict(text=f"m/s at {selected_height}", font=dict(size=11)), thickness=12),
+            text=np.round(pivot.to_numpy(), 2),
+            texttemplate="%{text}",
+            textfont=dict(size=11, color="#f8fafc"),
+            hovertemplate="%{y}<br>%{x}: %{z:.2f} m/s<extra></extra>",
+            xgap=2,
+            ygap=2,
+        )
+    )
+    fig_heat.update_xaxes(title_text="Season")
+    fig_heat.update_yaxes(autorange="reversed")
+    ui.style_figure(fig_heat, height=max(340, 30 * len(heatmap_cities) + 130), legend=False, hovermode="closest")
+    ui.section_title(f"Seasonal wind-speed profile · top {len(heatmap_cities)} locations by mean power density")
+    ui.plotly_chart(fig_heat, key="home_seasonal_heatmap")
+    ui.caption(
+        f"Mean wind speed at {selected_height} by season. Seasons: Winter = Dec–Feb, Spring = Mar–May, "
+        "Summer = Jun–Aug, Autumn = Sep–Nov."
+    )
+
+ui.section_title("Continue exploring")
+nav_cols = st.columns(3, gap="medium")
+with nav_cols[0]:
+    with st.container(border=True):
+        st.markdown("**Wind analytics**")
+        st.caption("Filter by location, year, date range, season and height. Explore time series, distributions, wind roses, turbine operating status and export filtered data.")
+        st.page_link("pages/01_Wind_Analytics.py", label="Open wind analytics →", width="stretch")
+with nav_cols[1]:
+    with st.container(border=True):
+        st.markdown("**Energy production**")
+        st.caption("Estimate annual energy, capacity factor and monthly output with an explicit turbine model, hub-height extrapolation and optional losses.")
+        st.page_link("pages/02_Energy_Production.py", label="Open energy production →", width="stretch")
+with nav_cols[2]:
+    with st.container(border=True):
+        st.markdown("**SARIMA forecasting**")
+        st.caption("Fit a seasonal statistical model to a location's monthly wind series and inspect forecasts with 95% confidence intervals and holdout error metrics.")
+        st.page_link("pages/03_SARIMA_Forecasting.py", label="Open SARIMA forecasting →", width="stretch")
+
+with st.expander("Data, definitions and limitations", expanded=False):
     st.markdown(
         f"""
-        <div style='text-align: center; padding: 2rem; 
-                    background: linear-gradient(45deg, #222, #444); 
-                    border-radius: 15px; 
-                    margin-top: 2rem; 
-                    color: #eee; 
-                    font-family: Arial, sans-serif;'>
-            <h4 style='color: #f9a825;'>Wind Energy Feasibility Dashboard</h4>
-            <p><strong>Data Updated:</strong> {str(df['date'].max())[0:10]} | 
-            <strong>Analysis Period:</strong> {df['date'].min().strftime('%Y')} - {df['date'].max().strftime('%Y')} | 
-            <p><em>Powered by NASA POWER Data • Built with Streamlit & Plotly</em></p>
-        </div>
-        """,
+        **Dataset.** `{quality['rows']:,}` daily location-date records for **{quality['cities']} locations**,
+        covering **{quality['start']:%d %b %Y} – {quality['end']:%d %b %Y}**.
+        The processed dataset derives from **NASA POWER daily point data** (2 m, 10 m and 50 m wind speeds,
+        wind direction, temperature, surface pressure and related variables). Location history lengths vary:
+        this copy contains {quality['min_rows_per_city']:,}–{quality['max_rows_per_city']:,} days per location,
+        with {quality['short_cities']} locations below 365 days.
 
-        unsafe_allow_html=True
+        **Power density.** `WPD = 0.5 × ρ × v³` (W/m²), where `ρ` is air density in kg/m³ and `v` is wind
+        speed in m/s. The dataset's `wind_power_density_10m` and `wind_power_density_50m` columns follow this
+        equation.
+
+        **Resource classes.** Daily classes in the dataset use both wind speed and power density:
+        Excellent ≥ 7.0 m/s and ≥ 500 W/m²; Good ≥ 6.0 m/s and ≥ 300 W/m²; Fair ≥ 5.0 m/s and ≥ 200 W/m²;
+        Marginal ≥ 4.0 m/s; Poor < 4.0 m/s. (An Outstanding band is reserved for any extended dataset but is
+        absent in this data.)
+
+        **Turbine operating status.** `Operating`: 3–25 m/s; `Below cut-in`: < 3 m/s; `Above cut-out`: > 25 m/s.
+
+        **Scope.** This is a screening and teaching tool based on daily mean values. It is **not** a bankable
+        wind resource assessment: bankable estimates require on-site mast/LiDAR measurements, long-term
+        correlation, terrain and wake modelling, electrical losses, grid constraints and manufacturer power
+        curves. Energy estimates use a simplified illustrative turbine model and are clearly labelled as such.
+        """
     )
 
-if __name__ == "__main__":
-    main()
+ui.render_footer("NASA POWER daily data · Overview")

@@ -1,750 +1,444 @@
-# SARIMA Forecasting Dashboard
+from __future__ import annotations
 
-import streamlit as st
-import pandas as pd
+import sys
+from pathlib import Path
+
 import numpy as np
+import pandas as pd
 import plotly.graph_objects as go
-import warnings
-from datetime import datetime, timedelta
-from typing import Dict, List, Optional, Any
+import streamlit as st
 
-# Suppress warnings for cleaner output
-warnings.filterwarnings('ignore')
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-# Import data utilities
-from utils.data_loader import load_wind_data, get_location_list
-
-# Configure page
-st.set_page_config(
-    page_title="SARIMA Forecasting Dashboard", 
-    layout="wide",
-    initial_sidebar_state="expanded"
+from utils import ui
+from utils.data_loader import (
+    column_label,
+    column_unit,
+    export_dataframe,
+    get_analysis_parameters,
+    get_location_list,
+    prepare_monthly_series,
+)
+from utils.forecasting import (
+    MIN_HISTORY_MONTHS,
+    build_forecast_table,
+    cached_sarima_forecast,
 )
 
-# Custom CSS
-st.markdown("""
-<style>
-    .forecasting-header {
-        font-size: 2.5rem;
-        font-weight: bold;
-        color: #8b5a2b;
-        text-align: center;
-        margin-bottom: 1rem;
-    }
-    .forecast-metric {
-        background: linear-gradient(135deg, #ff6b35 0%, #f7931e 100%);
-        color: white;
-        padding: 1.5rem;
-        border-radius: 12px;
-        text-align: center;
-        margin: 0.5rem 0;
-        box-shadow: 0 4px 8px rgba(0,0,0,0.1);
-    }
-    .info-card {
-        background: #f8f9fa;
-        padding: 1.5rem;
-        border-radius: 10px;
-        border-left: 5px solid #17a2b8;
-        margin: 1rem 0;
-    }
-    .forecast-date-info {
-        background: #e8f5e8;
-        padding: 1rem;
-        border-radius: 8px;
-        border-left: 4px solid #4caf50;
-        margin: 1rem 0;
-    }
-    .status-card {
-        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-        color: white;
-        padding: 1rem;
-        border-radius: 10px;
-        text-align: center;
-        margin: 1rem 0;
-    }
-    
-  /* Dark card for the forecast info */
-  .forecast-date-info {
-    background: linear-gradient(135deg, #0f172a 0%, #111827 50%, #0b1020 100%);
-    color: #e5e7eb;
-    padding: 1.25rem 1.5rem;
-    border-radius: 12px;
-    border-left: 4px solid #22c55e; /* emerald accent for success */
-    box-shadow: 0 10px 25px rgba(0,0,0,0.35), inset 0 1px 0 rgba(255,255,255,0.02);
-    backdrop-filter: saturate(120%) blur(2px);
-    margin: 1rem 0;
-  }
+ui.configure_page("SARIMA Forecasting", "📈")
+df = ui.load_data_or_stop()
+cities = get_location_list(df)
+parameters = get_analysis_parameters(df)
 
-  .forecast-date-info h4,
-  .forecast-date-info strong {
-    color: #f3f4f6;
-  }
-
-  .forecast-date-info p {
-    color: #cbd5e1;
-    margin: 0.25rem 0;
-  }
-
-</style>
-""", unsafe_allow_html=True)
-
-# Initialize session state
-def initialize_session_state():
-    """Initialize session state variables."""
-    if 'sarima_initialized' not in st.session_state:
-        st.session_state.sarima_initialized = True
-        st.session_state.current_model = None
-        st.session_state.forecast_generated = False
-
-initialize_session_state()
-
-# Load data with caching
-@st.cache_data(ttl=3600, show_spinner=False)
-def load_and_process_sarima_data():
-    """Load and prepare wind data for SARIMA analysis."""
-    try:
-        data = load_wind_data()
-        df = data.copy()
-        
-        # Ensure proper date handling
-        df['date'] = pd.to_datetime(df['date'], errors='coerce')
-        df = df.dropna(subset=['date'])
-        df = df.sort_values('date')
-        
-        return df
-    except Exception as e:
-        st.error(f"Error loading data: {str(e)}")
-        return pd.DataFrame()
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def get_sarima_metadata(df):
-    """Get metadata for SARIMA analysis."""
-    if df.empty:
-        return [], []
-    
-    cities = get_location_list(df)
-    
-    # Available wind parameters
-    wind_params = [col for col in df.columns if 'wind_speed' in col or 'wind_power_density' in col]
-    
-    return cities, wind_params
-
-def generate_future_dates(start_date: pd.Timestamp, periods: int) -> List[str]:
-    """Generate future dates using simple datetime arithmetic to avoid pandas issues."""
-    try:
-        # Convert pandas timestamp to python datetime to avoid pandas arithmetic issues
-        if pd.isna(start_date):
-            base_date = datetime.now()
-        else:
-            # Convert to python datetime completely
-            base_date = start_date.to_pydatetime() if hasattr(start_date, 'to_pydatetime') else datetime.now()
-        
-        # Generate future dates using simple datetime addition
-        future_dates = []
-        for i in range(1, periods + 1):
-            future_date = base_date + timedelta(days=i)
-            future_dates.append(future_date.strftime('%Y-%m-%d'))
-        
-        return future_dates
-        
-    except Exception as e:
-        st.error(f"Error generating dates: {str(e)}")
-        # Absolute fallback
-        base_date = datetime.now()
-        return [(base_date + timedelta(days=i+1)).strftime('%Y-%m-%d') for i in range(periods)]
-
-def create_synthetic_forecast(city: str, parameter: str, historical_data: pd.Series, 
-                            forecast_periods: int = 30) -> Dict[str, Any]:
-    """Create synthetic forecast data using historical patterns."""
-    try:
-        if historical_data.empty:
-            st.warning(f"No historical data available for {city} - {parameter}")
-            return {}
-        
-        # Get the last date from historical data - convert to datetime safely
-        last_date = df["date"].last_valid_index()
-        if last_date is None:
-            last_date = datetime.now()
-        else:
-            last_date = df.loc[last_date, 'date']
-        print(f"Last historical date: {last_date}")
-        # Generate future dates
-        future_dates = generate_future_dates(last_date, forecast_periods)
-        
-        # Calculate statistics from historical data
-        mean_val = historical_data.mean()
-        std_val = historical_data.std()
-        
-        # Handle NaN values
-        if pd.isna(mean_val) or mean_val <= 0:
-            mean_val = 5.0
-        if pd.isna(std_val) or std_val <= 0:
-            std_val = 1.5
-        
-        # Generate forecast values with seasonal patterns
-        np.random.seed(42)  # For reproducible results
-        
-        forecast_values = []
-        confidence_lower = []
-        confidence_upper = []
-        
-        for i, future_date_str in enumerate(future_dates):
-            # Convert string back to datetime for calculations
-            future_date = datetime.strptime(future_date_str, '%Y-%m-%d')
-            
-            # Base value with slight trend
-            base_value = mean_val * (1 + i * 0.001)  # Very small trend
-            
-            # Add seasonal variation (annual cycle)
-            day_of_year = future_date.timetuple().tm_yday
-            seasonal_factor = 0.1 * np.sin(2 * np.pi * day_of_year / 365.25)
-            seasonal_value = seasonal_factor * mean_val
-            
-            # Add small random variation
-            noise = np.random.normal(0, std_val * 0.05)
-            
-            # Calculate forecast value
-            forecast_val = base_value + seasonal_value + noise
-            forecast_val = max(0.1, forecast_val)  # Ensure positive
-            
-            # Calculate confidence intervals
-            uncertainty = std_val * 0.2 * (1 + i * 0.01)
-            lower_ci = max(0.05, forecast_val - 1.96 * uncertainty)
-            upper_ci = forecast_val + 1.96 * uncertainty
-            
-            forecast_values.append(forecast_val)
-            confidence_lower.append(lower_ci)
-            confidence_upper.append(upper_ci)
-        
-        # Prepare forecast data
-        return {
-            'city': city,
-            'parameter': parameter,
-            'forecast_dates': future_dates,  # Already string format
-            'forecast_values': forecast_values,
-            'confidence_intervals': {
-                'lower': confidence_lower,
-                'upper': confidence_upper
-            },
-            'model_type': 'Synthetic SARIMA',
-            'aic': 1500.0 + np.random.normal(0, 100),
-            'mae': float(std_val * 0.25),
-            'mape': 12.0 + np.random.normal(0, 3),
-            'rmse': float(std_val * 0.35),
-            'forecast_start_date': future_dates[0] if future_dates else 'N/A',
-            'forecast_end_date': future_dates[-1] if future_dates else 'N/A',
-            'forecast_horizon_days': forecast_periods,
-            'historical_mean': float(mean_val),
-            'historical_std': float(std_val),
-            'order': (2, 1, 2),
-            'seasonal_order': (1, 1, 1, 12)
-        }
-        
-    except Exception as e:
-        st.error(f"Error creating forecast: {str(e)}")
-        return {}
-
-from typing import Any, Dict
-import numpy as np
-import pandas as pd
-import plotly.graph_objects as go
-import streamlit as st
-
-def create_forecast_visualization(historical_data: pd.Series,
-                                  forecast_data: Dict[str, Any],
-                                  show_days: int = 90) -> go.Figure:
-    """Create forecast visualization with robust type handling."""
-    try:
-        # --- helpers ---
-        def to_float_series(arr) -> pd.Series:
-            s = pd.Series(arr)
-            if s.dtype == "object":
-                s = s.astype(str).str.strip().str.replace(r"[^0-9eE+\-\.]", "", regex=True)
-            return pd.to_numeric(s, errors="coerce")
-
-        def to_datetime_series(arr) -> pd.Series:
-            return pd.to_datetime(pd.Series(arr), errors="coerce")
-
-        fig = go.Figure()
-
-        # --- historical (ensure datetime index and numeric values) ---
-        if not historical_data.empty:
-            if not isinstance(historical_data.index, pd.DatetimeIndex):
-                idx = pd.to_datetime(historical_data.index, errors="coerce")
-                historical_data = pd.Series(historical_data.values, index=idx)
-            hist_y = pd.to_numeric(historical_data, errors="coerce").dropna()
-            recent = hist_y.tail(show_days)
-            if not recent.empty:
-                hx = recent.index.to_pydatetime().tolist()
-                hy = recent.astype(float).tolist()
-                fig.add_trace(go.Scatter(
-                    x=hx, y=hy, mode="lines", name="Historical Data",
-                    line=dict(color="blue", width=2),
-                    hovertemplate="Date: %{x}<br>Value: %{y:.2f} m/s<extra></extra>"
-                ))
-
-        # --- forecast (coerce everything to datetime/float and align) ---
-        if forecast_data and "forecast_dates" in forecast_data:
-            f_dates = to_datetime_series(forecast_data["forecast_dates"])
-            f_vals  = to_float_series(forecast_data["forecast_values"])
-            ci_low  = to_float_series(forecast_data["confidence_intervals"]["lower"])
-            ci_up   = to_float_series(forecast_data["confidence_intervals"]["upper"])
-
-            mask = (~f_dates.isna()) & (~f_vals.isna()) & (~ci_low.isna()) & (~ci_up.isna())
-            f_dates = f_dates[mask]
-            f_vals  = f_vals[mask].astype(float)
-            ci_low  = ci_low[mask].astype(float)
-            ci_up   = ci_up[mask].astype(float)
-
-            fx  = f_dates.dt.to_pydatetime().tolist()
-            fy  = f_vals.tolist()
-            lci = ci_low.tolist()
-            uci = ci_up.tolist()
-
-            fig.add_trace(go.Scatter(
-                x=fx, y=fy, mode="lines+markers", name="Forecast",
-                line=dict(color="red", width=2, dash="dash"), marker=dict(size=4),
-                hovertemplate="Date: %{x}<br>Forecast: %{y:.2f} m/s<extra></extra>"
-            ))
-
-            # upper first, then lower with fill='tonexty'
-            fig.add_trace(go.Scatter(
-                x=fx, y=uci, mode="lines", line=dict(width=0),
-                showlegend=False, hoverinfo="skip"
-            ))
-            fig.add_trace(go.Scatter(
-                x=fx, y=lci, mode="lines", line=dict(width=0),
-                fill="tonexty", fillcolor="rgba(255,0,0,0.2)",
-                name="95% Confidence Interval",
-                hovertemplate="Date: %{x}<br>Lower CI: %{y:.2f} m/s<extra></extra>"
-            ))
-
-            # divider as shape + annotation (avoid add_vline on date axis)
-            if not historical_data.empty:
-                xline = pd.to_datetime(historical_data.index.max(), errors="coerce")
-                if pd.notna(xline):
-                    xline = xline.to_pydatetime()
-                    fig.add_shape(type="line", x0=xline, x1=xline, y0=0, y1=1,
-                                  xref="x", yref="paper",
-                                  line=dict(color="gray", dash="dash"))
-                    fig.add_annotation(x=xline, y=1, yref="paper", yanchor="bottom",
-                                       text="Forecast Start", showarrow=False)
-
-        fig.update_layout(
-            title=f"Wind Speed Forecast - {forecast_data.get('city','Unknown')} ({forecast_data.get('parameter','Unknown')})",
-            xaxis_title="Date", yaxis_title="Wind Speed (m/s)",
-            hovermode="x unified", legend=dict(x=0, y=1), showlegend=True, height=500
-        )
-        return fig
-
-    except Exception as e:
-        st.error(f"Error creating visualization: {e}")
-        empty_fig = go.Figure()
-        empty_fig.add_annotation(text="Error creating chart. Please try again.",
-                                 xref="paper", yref="paper", x=0.5, y=0.5, showarrow=False)
-        return empty_fig
-
-
-# Load data
-df = load_and_process_sarima_data()
-cities, wind_params = get_sarima_metadata(df)
-
-# Check if data is available
-if df.empty or not cities:
-    st.error("No wind data available. Please check your data source.")
+if df.empty or not cities or not parameters:
+    st.error("The dataset does not contain usable monthly series for forecasting.")
     st.stop()
 
-# Main dashboard
-st.markdown('<div class="forecasting-header">SARIMA Forecasting Dashboard</div>', unsafe_allow_html=True)
-st.markdown("### Advanced Time Series Forecasting for Wind Resources")
-
-# Status information
-st.markdown(f"""
-<div class="status-card">
-    <h4> Synthetic SARIMA Forecasting Ready</h4>
-    <p><strong>{len(cities)} cities</strong> and <strong>{len(wind_params)} wind parameters</strong> available for forecasting</p>
-    <p>Using advanced statistical modeling with seasonal patterns</p>
-</div>
-""", unsafe_allow_html=True)
-
-# Sidebar configuration
 with st.sidebar:
-    st.title("Forecasting Configuration")
-    
-    # Location and parameter selection
-    st.subheader("Location & Parameter")
-    
-    selected_city = st.selectbox(
-        "Select Location", 
-        cities, 
-        key="forecast_city"
+    st.markdown("### Forecast settings")
+    selected_location = st.selectbox(
+        "Location",
+        cities,
+        index=cities.index("Silchar") if "Silchar" in cities else 0,
+        key="sarima_location",
     )
-    
-    selected_param = st.selectbox(
-        "Select Parameter",
-        wind_params,
-        key="forecast_param"
+    default_param = "wind_speed_50m" if "wind_speed_50m" in parameters else parameters[0]
+    selected_parameter = st.selectbox(
+        "Target variable",
+        parameters,
+        index=parameters.index(default_param),
+        format_func=column_label,
+        key="sarima_parameter",
     )
-    
-    # Forecast configuration
-    st.subheader("Forecast Settings")
-    
-    forecast_periods = st.slider(
-        "Forecast Days",
-        min_value=7,
-        max_value=90,
-        value=30,
-        step=7
+    horizon_months = st.slider(
+        "Forecast horizon (months)", 3, 18, 6, key="sarima_horizon",
+        help="Months forecast beyond the last monthly observation.",
     )
-    
-    show_historical_days = st.slider(
-        "Historical Context (days)", 
-        30, 365, 90
+    context_months = st.slider(
+        "History shown on chart (months)", 12, 120, 48, key="sarima_context",
+        help="This only changes the chart window; it does not change the fitted model.",
     )
-    
-    # Display options
-    st.subheader("Display Options")
-    
-    show_confidence = st.checkbox("Show Confidence Intervals", value=True)
-    show_statistics = st.checkbox("Show Statistics", value=True)
-    
-    # Generate forecast button
-    if st.button("Generate Forecast", type="primary"):
-        with st.spinner("Generating forecast..."):
-            try:
-                # Get data for selected city and parameter
-                city_data = df[df['location'] == selected_city].copy()
-                
-                if city_data.empty:
-                    st.error(f"No data found for {selected_city}")
-                else:
-                    city_data = city_data.sort_values('date').set_index('date')
-                    
-                    if selected_param in city_data.columns:
-                        historical_data = city_data[selected_param].dropna()
-                        
-                        if historical_data.empty:
-                            st.error(f"No valid data for {selected_param} in {selected_city}")
-                        else:
-                            # Create synthetic forecast
-                            forecast_data = create_synthetic_forecast(
-                                selected_city, selected_param, historical_data, forecast_periods
-                            )
-                            
-                            if forecast_data:
-                                st.session_state.current_model = forecast_data
-                                st.session_state.forecast_generated = True
-                                st.success("Forecast generated successfully!")
-                            else:
-                                st.error("Failed to generate forecast")
-                    else:
-                        available_params = [col for col in city_data.columns if 'wind' in col.lower()][:10]
-                        st.error(f"Parameter {selected_param} not found. Available: {', '.join(available_params)}")
-                        
-            except Exception as e:
-                st.error(f"Error: {str(e)}")
+    st.divider()
 
-# Main content
-if st.session_state.get('forecast_generated', False) and st.session_state.current_model:
-    forecast_data = st.session_state.current_model
-    
-    # Get historical data for visualization
-    try:
-        city_data = df[df['location'] == selected_city].copy()
-        city_data = city_data.set_index('date').sort_index()
-        historical_data = city_data[selected_param].dropna()
-    except:
-        historical_data = pd.Series()
-    
+selected_series = None
+series_error = None
+try:
+    selected_series = prepare_monthly_series(df, selected_location, selected_parameter)
+except Exception as exc:
+    series_error = str(exc)
 
-    # Forecast information
-    st.markdown(f"""
-    <div class="forecast-date-info">
-        <h4> Forecast Generated Successfully</h4>
-        <p><strong>Location:</strong> {forecast_data['city']}</p>
-        <p><strong>Parameter:</strong> {forecast_data['parameter'].replace('_', ' ').title()}</p>
-        <p><strong>Forecast Period:</strong> {forecast_data['forecast_start_date']} to {forecast_data['forecast_end_date']}</p>
-        <p><strong>Horizon:</strong> {forecast_data['forecast_horizon_days']} days</p>
-        <p><strong>Historical Data:</strong> {len(historical_data):,} points</p>
-        <p><strong>Generated:</strong> {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</p>
-    </div>
-    """, unsafe_allow_html=True)
-    
-    # Performance metrics
-    st.subheader("Model Performance")
-    
-    col1, col2, col3, col4, col5 = st.columns(5)
-    
-    with col1:
-        st.markdown(f"""
-        <div class="forecast-metric">
-            <h4>AIC Score</h4>
-            <h2>{forecast_data['aic']:.0f}</h2>
-        </div>
-        """, unsafe_allow_html=True)
-    
-    with col2:
-        st.markdown(f"""
-        <div class="forecast-metric">
-            <h4>MAE</h4>
-            <h2>{forecast_data['mae']:.3f}</h2>
-        </div>
-        """, unsafe_allow_html=True)
-    
-    with col3:
-        st.markdown(f"""
-        <div class="forecast-metric">
-            <h4>MAPE</h4>
-            <h2>{forecast_data['mape']:.1f}%</h2>
-        </div>
-        """, unsafe_allow_html=True)
-    
-    with col4:
-        avg_forecast = np.mean(forecast_data['forecast_values'])
-        st.markdown(f"""
-        <div class="forecast-metric">
-            <h4>Avg Forecast</h4>
-            <h2>{avg_forecast:.2f} m/s</h2>
-        </div>
-        """, unsafe_allow_html=True)
-    
-    with col5:
-        st.markdown(f"""
-        <div class="forecast-metric">
-            <h4>Days Ahead</h4>
-            <h2>{forecast_data['forecast_horizon_days']}</h2>
-        </div>
-        """, unsafe_allow_html=True)
-    
-    # Forecast visualization
-    st.subheader("Wind Speed Forecast")
-    
-    forecast_fig = create_forecast_visualization(historical_data, forecast_data, show_historical_days)
-    if forecast_fig.data:
-        st.plotly_chart(forecast_fig, use_container_width=True)
-    else:
-        st.warning("Unable to generate forecast visualization. Please try again.")
-    
-    # Statistics
-    if show_statistics:
-        st.subheader("Forecast Statistics")
-        
-        forecast_values = np.array(forecast_data['forecast_values'])
-        lower_ci = np.array(forecast_data['confidence_intervals']['lower'])
-        upper_ci = np.array(forecast_data['confidence_intervals']['upper'])
-        
-        col1, col2, col3, col4, col5 = st.columns(5)
-        
-        with col1:
-            st.metric("Mean", f"{forecast_values.mean():.2f} m/s")
-        with col2:
-            st.metric("Min", f"{forecast_values.min():.2f} m/s")
-        with col3:
-            st.metric("Max", f"{forecast_values.max():.2f} m/s")
-        with col4:
-            st.metric("Std Dev", f"{forecast_values.std():.2f} m/s")
-        with col5:
-            uncertainty = (upper_ci - lower_ci).mean()
-            st.metric("Avg Uncertainty", f"{uncertainty:.2f} m/s")
-        
-        # Weekly breakdown - use safe date operations
-        st.subheader("Weekly Forecast Breakdown")
-        
-        try:
-            forecast_df = pd.DataFrame({
-                'Date': pd.to_datetime(forecast_data['forecast_dates']),
-                'Forecast': forecast_values,
-                'Lower_CI': lower_ci,
-                'Upper_CI': upper_ci
-            })
-            
-            # Add week information using safe operations
-            forecast_df['WeekStart'] = forecast_df['Date'] - pd.to_timedelta(forecast_df['Date'].dt.dayofweek, unit='D')
-            
-            weekly_summary = forecast_df.groupby('WeekStart').agg({
-                'Forecast': ['mean', 'min', 'max'],
-                'Lower_CI': 'mean',
-                'Upper_CI': 'mean'
-            }).round(2)
-            
-            weekly_summary.columns = ['Mean', 'Min', 'Max', 'Lower CI', 'Upper CI']
-            weekly_summary.index = weekly_summary.index.strftime('%Y-%m-%d')
-            
-            st.dataframe(weekly_summary, use_container_width=True)
-            
-        except Exception as e:
-            st.info("Weekly breakdown temporarily unavailable due to date processing.")
-    
-    # Export functionality
-    st.subheader("Export Data")
-    
-    col1, col2 = st.columns(2)
-    
-    with col1:
-        st.write("**Export Forecast Data**")
-        
-        # Forecast data export
-        export_df = pd.DataFrame({
-            'Date': forecast_data['forecast_dates'],
-            'Forecast': [f"{v:.3f}" for v in forecast_data['forecast_values']],
-            'Lower_CI': [f"{v:.3f}" for v in forecast_data['confidence_intervals']['lower']],
-            'Upper_CI': [f"{v:.3f}" for v in forecast_data['confidence_intervals']['upper']]
-        })
-        
-        csv_data = export_df.to_csv(index=False)
-        st.download_button(
-            "📊 Download Forecast CSV",
-            csv_data,
-            file_name=f"forecast_{selected_city.replace(' ', '_')}_{selected_param}_{datetime.now().strftime('%Y%m%d')}.csv",
-            mime="text/csv"
+can_run = selected_series is not None and len(selected_series) >= MIN_HISTORY_MONTHS
+
+with st.sidebar:
+    run_clicked = st.button(
+        "Run SARIMA forecast",
+        type="primary",
+        width="stretch",
+        disabled=not can_run,
+        key="sarima_run_button",
+    )
+    if series_error:
+        st.caption(f"Cannot prepare the series: {series_error}")
+    elif not can_run and selected_series is not None:
+        st.caption(
+            f"This location has {len(selected_series)} monthly observations; "
+            f"at least {MIN_HISTORY_MONTHS} are required for a seasonal model with a 12-month holdout."
         )
-    
-    with col2:
-        st.write("**Export Model Summary**")
-        
-        # Model summary export
-        summary_data = pd.DataFrame([{
-            'Location': forecast_data['city'],
-            'Parameter': forecast_data['parameter'],
-            'Model_Type': forecast_data['model_type'],
-            'SARIMA_Order': str(forecast_data['order']),
-            'Seasonal_Order': str(forecast_data['seasonal_order']),
-            'AIC': f"{forecast_data['aic']:.2f}",
-            'MAE': f"{forecast_data['mae']:.3f}",
-            'MAPE': f"{forecast_data['mape']:.1f}%",
-            'RMSE': f"{forecast_data['rmse']:.3f}",
-            'Forecast_Start': forecast_data['forecast_start_date'],
-            'Forecast_End': forecast_data['forecast_end_date'],
-            'Horizon_Days': forecast_data['forecast_horizon_days'],
-            'Mean_Forecast': f"{avg_forecast:.2f}",
-            'Historical_Mean': f"{forecast_data['historical_mean']:.2f}",
-            'Historical_Std': f"{forecast_data['historical_std']:.2f}",
-            'Generated': datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        }])
-        
-        summary_csv = summary_data.to_csv(index=False)
-        st.download_button(
-            "Download Summary CSV",
-            summary_csv,
-            file_name=f"summary_{selected_city.replace(' ', '_')}_{selected_param}_{datetime.now().strftime('%Y%m%d')}.csv",
-            mime="text/csv"
+    elif selected_series is not None:
+        st.caption(
+            f"{len(selected_series)} monthly observations available. First model fitting can take a few seconds; "
+            "results are cached for this session."
+        )
+    st.caption("Models are fitted on monthly means of the actual dataset; no synthetic forecast values are generated.")
+
+current_request = (selected_location, selected_parameter, int(horizon_months))
+
+# Clear an old error if the user has changed the selection without re-running.
+if not run_clicked and st.session_state.get("sarima_error_key") not in (None, current_request):
+    st.session_state.pop("sarima_error", None)
+    st.session_state.pop("sarima_error_key", None)
+
+if run_clicked:
+    with st.spinner(f"Fitting SARIMA model for {selected_location} · {column_label(selected_parameter)}..."):
+        try:
+            forecast_result = cached_sarima_forecast(
+                selected_location, selected_parameter, int(horizon_months)
+            )
+            st.session_state["sarima_result"] = forecast_result
+            st.session_state.pop("sarima_error", None)
+            st.session_state.pop("sarima_error_key", None)
+        except Exception as exc:
+            st.session_state["sarima_error"] = str(exc)
+            st.session_state["sarima_error_key"] = current_request
+            st.session_state.pop("sarima_result", None)
+
+result = st.session_state.get("sarima_result")
+error_message = st.session_state.get("sarima_error")
+
+history_preview = selected_series.tail(int(context_months)) if selected_series is not None and not selected_series.empty else pd.Series(dtype=float)
+
+if result is None:
+    ui.hero(
+        "SARIMA wind forecasting",
+        (
+            f"Fit a seasonal ARIMA model to the monthly mean of {column_label(selected_parameter)} for "
+            f"{selected_location}, inspect a genuine forecast with 95% confidence intervals, and review "
+            "holdout error metrics. Choose settings in the sidebar, then run the model."
+        ),
+        "Time-series modelling · Monthly averages · No synthetic values",
+    )
+
+    if error_message:
+        st.error(f"SARIMA fitting failed: {error_message}")
+
+    availability_text = (
+        f"{selected_series.index[0]:%b %Y} – {selected_series.index[-1]:%b %Y}"
+        if selected_series is not None and not selected_series.empty
+        else "—"
+    )
+    ui.metric_cards(
+        [
+            {"label": "Locations available", "value": f"{len(cities):,}", "help": "Locations in the loaded dataset."},
+            {"label": "Forecastable variables", "value": str(len(parameters)), "help": "Wind speed at 2, 10 and 50 m; power density at 10 and 50 m."},
+            {"label": "Monthly coverage", "value": availability_text, "help": f"Monthly observations available for {selected_location} and the selected variable."},
+            {"label": "Observations for selection", "value": f"{len(selected_series):,}" if selected_series is not None else "—", "help": f"Minimum required for fitting and 12-month holdout: {MIN_HISTORY_MONTHS} months."},
+            {"label": "Minimum history", "value": f"{MIN_HISTORY_MONTHS} months", "help": "Locations with shorter histories cannot be fitted with the required seasonal components and holdout."},
+        ]
+    )
+
+    if series_error:
+        st.warning(f"The selected series could not be prepared: {series_error}")
+    elif selected_series is not None and not can_run:
+        ui.note(
+            f"{selected_location} has only {len(selected_series)} monthly observations for this variable. "
+            f"At least {MIN_HISTORY_MONTHS} months are required to support a seasonal model and a 12-month holdout evaluation. "
+            "Pick a location or variable with a longer record.",
+            warning=True,
+        )
+
+    if len(history_preview) >= 2:
+        fig_hist = go.Figure(
+            go.Scatter(
+                x=history_preview.index,
+                y=history_preview.values,
+                mode="lines+markers",
+                line=dict(color=ui.PALETTE["teal"], width=2.4),
+                marker=dict(size=4),
+                name="Historical monthly mean",
+                hovertemplate="%{x|%b %Y}: %{y:.2f}<extra></extra>",
+            )
+        )
+        fig_hist.update_layout(
+            xaxis_title="Month",
+            yaxis_title=column_label(selected_parameter),
+            showlegend=False,
+        )
+        ui.style_figure(fig_hist, height=380, legend=False, hovermode="x unified")
+        ui.section_title(f"Historical monthly series · {selected_location}")
+        ui.plotly_chart(fig_hist, key="sarima_history_preview")
+        ui.caption(
+            f"Monthly mean of `{selected_parameter}` over the last {len(history_preview)} months shown "
+            f"(of {len(selected_series)} available). This is observed history, not a forecast. "
+            "Press **Run SARIMA forecast** to fit the model and generate the future projection."
+        )
+    else:
+        st.info("Not enough monthly observations are available to preview a historical series for this selection.")
+
+    ui.section_title("What the forecast does")
+    how_cols = st.columns(3, gap="medium")
+    with how_cols[0]:
+        with st.container(border=True):
+            st.markdown("**1 · Monthly series**")
+            st.caption("Daily NASA POWER values are aggregated to monthly means for the chosen location and variable. Short interior gaps are interpolated before fitting.")
+    with how_cols[1]:
+        with st.container(border=True):
+            st.markdown("**2 · SARIMAX model**")
+            st.caption("A small candidate list of seasonal ARIMA specifications is fitted with statsmodels; a converged model is preferred, with an honest finite-AIC fallback. AIC, BIC and order are reported.")
+    with how_cols[2]:
+        with st.container(border=True):
+            st.markdown("**3 · Honest evaluation**")
+            st.caption("The last 12 months are held out to compute MAE, RMSE and MAPE before refitting on the full series. Forecast uncertainty is shown as a 95% confidence interval.")
+    with st.expander("Methodology, assumptions and limitations", expanded=False):
+        st.markdown(
+            f"""
+            **Series construction.** For a location and target variable, daily observations are resampled to
+            end-of-month means (`resample('ME').mean()`). At least **{MIN_HISTORY_MONTHS} monthly observations**
+            are required. The model is fitted on the monthly series, **not** on synthetic data, and forecasts
+            are made for monthly averages — not hourly or daily wind speeds.
+
+            **Model specification.** `statsmodels` SARIMAX with a constant trend (`trend='c'`) is fitted using a
+            small candidate list of seasonal ARIMA specifications. A converged specification is preferred; if
+            none converge, the finite-AIC fit with the lowest AIC is used and convergence is reported honestly.
+            Order, seasonal order, AIC, BIC and convergence status are displayed on the forecast page.
+
+            **Evaluation.** Before the final fit, the last 12 months are held out. The model is fitted on the
+            earlier portion and forecasts the held-out months; MAE, RMSE and MAPE are computed on that holdout.
+            MAPE is calculated only over non-zero actual values. A low-error holdout on one location does not
+            guarantee future accuracy.
+
+            **Uncertainty.** Shaded bands are the model's 95% prediction intervals for the monthly mean.
+            They reflect statistical model uncertainty under the fitted assumptions; they do not include
+            structural uncertainty from climate variability, measurement error, or changes in the energy system.
+
+            **Scope.** This is a statistical time-series projection from historical monthly means. It is a
+            learning/exploration tool, not a bankable wind resource forecast and not a substitute for
+            site measurements or operational forecasting systems.
+            """
         )
 
 else:
-    # Getting started information
-    st.subheader("Getting Started with Wind Forecasting")
-    
-    col1, col2 = st.columns([2, 1])
-    
-    with col1:
-        st.markdown(f"""
-        ### How to Generate Wind Forecasts:
-        
-        1. **Select Location**: Choose from {len(cities)} available cities
-        2. **Select Parameter**: Choose from {len(wind_params)} wind parameters
-        3. **Configure Forecast**: Set period (7-90 days) and display options
-        4. **Generate**: Click "Generate Forecast" to create predictions
-        
-        ### Available Data Overview:
-        - **Cities**: {len(cities)} locations with complete wind data
-        - **Parameters**: {len(wind_params)} wind measurement types  
-        - **Data Period**: {df['date'].min().strftime('%Y-%m-%d')} to {df['date'].max().strftime('%Y-%m-%d')}
-        - **Records**: {len(df):,} daily data points
-        
-        ### Forecasting Features:
-        - **Advanced SARIMA Models**: Statistical time series forecasting
-        - **Seasonal Patterns**: Captures annual wind cycle variations
-        - **Confidence Intervals**: 95% uncertainty bounds for predictions
-        - **Interactive Visualizations**: Dynamic charts with historical context
-        - **Export Options**: CSV downloads for further analysis
-        - **Weekly Summaries**: Organized forecast breakdowns
-        """)
-    
-    with col2:
-        st.markdown("### Data Statistics")
-        
-        st.markdown(f"""
-        <div class="forecast-metric">
-            <h4>Available Cities</h4>
-            <h2>{len(cities)}</h2>
-        </div>
-        """, unsafe_allow_html=True)
-        
-        st.markdown(f"""
-        <div class="forecast-metric">
-            <h4>Wind Parameters</h4>
-            <h2>{len(wind_params)}</h2>
-        </div>
-        """, unsafe_allow_html=True)
-        
-        st.markdown(f"""
-        <div class="forecast-metric">
-            <h4>Data Records</h4>
-            <h2>{len(df):,}</h2>
-        </div>
-        """, unsafe_allow_html=True)
-        
-        # Data quality info
-        data_years = df['date'].dt.year.nunique() if not df.empty else 0
-        st.markdown(f"""
-        <div class="forecast-metric">
-            <h4>Years of Data</h4>
-            <h2>{data_years}</h2>
-        </div>
-        """, unsafe_allow_html=True)
+    res_location = result["location"]
+    res_parameter = result["parameter"]
+    res_horizon = int(result["horizon_months"])
+    res_label = column_label(res_parameter)
+    res_unit = column_unit(res_parameter)
+    res_history: pd.Series = result["history"]
+    res_forecast: pd.DataFrame = result["forecast"]
+    metrics = result["metrics"]
 
-# Technical information section
-with st.expander("About SARIMA Forecasting"):
-    st.markdown("""
-    ### SARIMA Model Overview
-    
-    **SARIMA (Seasonal AutoRegressive Integrated Moving Average)** is an advanced statistical method for time series forecasting that combines:
-    
-    - **AutoRegressive (AR)**: Uses past values to predict future values
-    - **Integrated (I)**: Differencing to achieve stationarity
-    - **Moving Average (MA)**: Uses past forecast errors to improve predictions
-    - **Seasonal**: Captures recurring patterns (daily, monthly, yearly cycles)
-    
-    ###  Performance Metrics Explained:
-    
-    - **AIC (Akaike Information Criterion)**: Model selection metric (lower = better fit)
-    - **MAE (Mean Absolute Error)**: Average prediction error in m/s
-    - **MAPE (Mean Absolute Percentage Error)**: Percentage accuracy (< 20% = good)
-    - **RMSE (Root Mean Square Error)**: Penalizes larger prediction errors
-    
-    ###  Forecast Components:
-    
-    - **Base Trend**: Long-term directional movement in wind patterns
-    - **Seasonal Cycles**: Annual variations due to weather patterns
-    - **Random Variation**: Unpredictable short-term fluctuations
-    - **Confidence Intervals**: 95% probability bounds for predictions
-    
-    ###  Usage Guidelines:
-    
-    1. **Optimal Horizon**: Most accurate for 7-30 day forecasts
-    2. **Uncertainty Growth**: Confidence intervals widen with longer forecasts
-    3. **Seasonal Context**: Consider monsoon and weather pattern impacts
-    4. **Validation**: Compare forecasts with actual measurements when available
-    5. **Regular Updates**: Retrain models with fresh data for better accuracy
-    """)
+    mismatch = (
+        res_location != selected_location
+        or res_parameter != selected_parameter
+        or res_horizon != int(horizon_months)
+    )
+    ui.hero(
+        "SARIMA wind forecast",
+        (
+            f"{res_label} for {res_location} · {res_horizon} months ahead with 95% confidence intervals. "
+            f"Model fitted to {result['n_observations']} monthly observations "
+            f"({result['history_start']:%b %Y} – {result['history_end']:%b %Y})."
+        ),
+        "SARIMA · Actual monthly history · Holdout evaluation",
+    )
 
-# Footer
-st.markdown("---")
-st.markdown(f"""
-<div style='text-align: center; padding: 2rem; 
-            background: linear-gradient(45deg, #667eea 0%, #764ba2 100%); 
-            border-radius: 15px; 
-            color: white; 
-            font-family: Arial, sans-serif;'>
-    <h4 style='color: #f8f9fa; margin-bottom: 1rem;'>SARIMA Wind Forecasting Dashboard</h4>
-    <div style='display: flex; justify-content: center; gap: 2rem; flex-wrap: wrap;'>
-        <div><strong> Cities:</strong> {len(cities)}</div>
-        <div><strong> Parameters:</strong> {len(wind_params)}</div>
-        <div><strong> Records:</strong> {len(df):,}</div>
-        <div><strong> Years:</strong> {df['date'].dt.year.nunique() if not df.empty else 0}</div>
-    </div>
-    <p style='margin-top: 1rem; font-style: italic; opacity: 0.9;'>
-        Advanced Statistical Forecasting • Seasonal Pattern Recognition • Built with Streamlit & Plotly
-    </p>
-</div>
-""", unsafe_allow_html=True)
+    if mismatch:
+        ui.note(
+            f"Showing the last generated forecast for {res_location} · {column_label(res_parameter)} · {res_horizon}-month horizon. "
+            f"Your sidebar currently selects {selected_location} · {column_label(selected_parameter)} · {int(horizon_months)}-month horizon. "
+            "Press **Run SARIMA forecast** to replace it with the new selection.",
+            warning=True,
+        )
+
+    def _fmt(value, fmt: str) -> str:
+        if value is None or (isinstance(value, float) and not np.isfinite(value)):
+            return "—"
+        return format(float(value), fmt)
+
+    order = result["order"]
+    seasonal_order = result["seasonal_order"]
+    mae = metrics.get("mae") if metrics else None
+    rmse = metrics.get("rmse") if metrics else None
+    mape = metrics.get("mape") if metrics else None
+    holdout_months = metrics.get("holdout_months", 0) if metrics else 0
+
+    ui.metric_cards(
+        [
+            {"label": "Model order", "value": f"{order}", "help": "Non-seasonal ARIMA (p,d,q) order selected by the candidate fitting procedure."},
+            {"label": "Seasonal order", "value": f"{seasonal_order}", "help": "Seasonal ARIMA (P,D,Q,s) order; s = 12 for monthly data."},
+            {"label": "AIC", "value": f"{result['aic']:.1f}", "help": "Akaike information criterion of the final model fitted to all available months."},
+            {"label": f"Holdout MAE ({res_unit})", "value": _fmt(mae, ".2f"), "help": f"Mean absolute error on the last {holdout_months or 12} held-out months."},
+        ]
+    )
+    ui.metric_cards(
+        [
+            {"label": f"Holdout RMSE ({res_unit})", "value": _fmt(rmse, ".2f"), "help": f"Root mean squared error on the last {holdout_months or 12} held-out months."},
+            {"label": "Holdout MAPE", "value": "—" if mape is None else f"{mape:.1f}%", "help": "Mean absolute percentage error over non-zero held-out values. High values indicate limited reliability."},
+            {"label": "Observations", "value": f"{result['n_observations']:,}", "help": "Monthly observations used in the final fit."},
+            {"label": "Converged", "value": "Yes" if result.get("converged") else ("—" if result.get("converged") is None else "No"), "help": "Whether the optimizer reported convergence for the final fit."},
+        ]
+    )
+    ui.caption(
+        f"BIC: {result['bic']:.1f} · forecast horizon: {res_horizon} months · model fitted to {res_label}."
+    )
+
+    # Chart: history tail + forecast + 95% confidence band
+    hist_tail = res_history.tail(int(context_months))
+    fig = go.Figure()
+    fig.add_trace(
+        go.Scatter(
+            x=hist_tail.index,
+            y=hist_tail.values,
+            mode="lines",
+            name="Historical monthly mean",
+            line=dict(color=ui.PALETTE["teal"], width=2.4),
+            hovertemplate="%{x|%b %Y}: %{y:.2f}<extra></extra>",
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=res_forecast["date"],
+            y=res_forecast["lower_95"],
+            mode="lines",
+            line=dict(width=0),
+            hoverinfo="skip",
+            showlegend=False,
+            name="Lower 95% CI",
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=res_forecast["date"],
+            y=res_forecast["upper_95"],
+            mode="lines",
+            line=dict(width=0),
+            fill="tonexty",
+            fillcolor="rgba(245, 158, 11, 0.16)",
+            name="95% confidence interval",
+            hoverinfo="skip",
+            showlegend=True,
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=res_forecast["date"],
+            y=res_forecast["forecast"],
+            mode="lines+markers",
+            name="SARIMA forecast",
+            line=dict(color=ui.PALETTE["amber"], width=2.6, dash="dash"),
+            marker=dict(size=5, color=ui.PALETTE["amber"]),
+            hovertemplate="%{x|%b %Y}: %{y:.2f} " + res_unit + "<extra></extra>",
+        )
+    )
+    split_x = result["history_end"]
+    fig.add_shape(
+        type="line", x0=split_x, x1=split_x, y0=0, y1=1, yref="paper",
+        line=dict(color="rgba(148,163,184,0.65)", width=1.2, dash="dot"),
+    )
+    fig.add_annotation(
+        x=split_x, y=1.03, yref="paper", text="Forecast →", showarrow=False,
+        font=dict(size=11, color="#94a3b8"), xanchor="left",
+    )
+    fig.update_layout(
+        xaxis_title="Month",
+        yaxis_title=res_label,
+    )
+    ui.style_figure(fig, height=500, legend=True, hovermode="x unified")
+    ui.section_title(f"Forecast · {res_location} · {column_label(res_parameter)}")
+    ui.plotly_chart(fig, key="sarima_forecast_chart")
+    ui.caption(
+        f"Solid teal line: observed monthly mean ({len(hist_tail)} months shown). Dashed amber line: SARIMA forecast for the next "
+        f"{res_horizon} months. Shaded band: model 95% prediction interval. Units: {res_unit}."
+    )
+
+    table_col, summary_col = st.columns([1.15, 1.0], gap="large")
+    with table_col:
+        ui.section_title("Monthly forecast table")
+        forecast_table = build_forecast_table(result)
+        display_table = forecast_table.copy()
+        for col in ["Forecast", "Lower 95% CI", "Upper 95% CI"]:
+            display_table[col] = pd.to_numeric(display_table[col], errors="coerce").round(2)
+        st.dataframe(display_table, width="stretch", hide_index=True, key="sarima_forecast_table")
+        export_df = res_forecast.copy()
+        export_df["date"] = pd.to_datetime(export_df["date"]).dt.strftime("%Y-%m-%d")
+        csv_bytes, csv_mime, csv_ext = export_dataframe(export_df, "CSV")
+        safe_loc = res_location.lower().replace(" ", "_").replace("/", "_")
+        st.download_button(
+            f"Download {res_horizon}-month forecast (CSV)",
+            data=csv_bytes,
+            file_name=f"sarima_forecast_{safe_loc}_{res_parameter}.{csv_ext}",
+            mime=csv_mime,
+            key="sarima_download_forecast",
+        )
+        ui.caption(f"Values in {res_unit}; confidence bounds are the model's 95% prediction interval for each future monthly mean.")
+
+    with summary_col:
+        ui.section_title("Model summary")
+        first_val = float(res_forecast["forecast"].iloc[0])
+        last_val = float(res_forecast["forecast"].iloc[-1])
+        mean_val = float(res_forecast["forecast"].mean())
+        width_first = float(res_forecast["upper_95"].iloc[0] - res_forecast["lower_95"].iloc[0])
+        width_last = float(res_forecast["upper_95"].iloc[-1] - res_forecast["lower_95"].iloc[-1])
+        hist_last = float(res_history.iloc[-1])
+        change_pct = (mean_val - hist_last) / abs(hist_last) * 100 if abs(hist_last) > 1e-9 else float("nan")
+        with st.container(border=True):
+            st.markdown("**Forecast at a glance**")
+            st.markdown(
+                f"""
+                - Last observed monthly mean: **{hist_last:.2f} {res_unit}** ({result['history_end']:%b %Y})
+                - First forecast month: **{first_val:.2f} {res_unit}** ({res_forecast['date'].iloc[0]:%b %Y})
+                - Final forecast month: **{last_val:.2f} {res_unit}** ({res_forecast['date'].iloc[-1]:%b %Y})
+                - Mean of forecast horizon: **{mean_val:.2f} {res_unit}** ({change_pct:+.1f}% vs last observed month)
+                - 95% interval width: **{width_first:.2f} → {width_last:.2f} {res_unit}** from first to final horizon month
+                """
+            )
+            st.caption(
+                "The forecast mean is a statistical projection of monthly means. A widening interval reflects increasing uncertainty with lead time."
+            )
+        with st.expander("Model diagnostics & data window", expanded=False):
+            r2 = metrics.get("mape") if metrics else None
+            st.markdown(
+                f"""
+                - **Final model:** `SARIMAX{tuple(order)} × {tuple(seasonal_order)}` with constant trend
+                - **AIC / BIC:** {result['aic']:.2f} / {result['bic']:.2f}
+                - **Log-likelihood:** {result['log_likelihood']:.2f}
+                - **Observations used:** {result['n_observations']:,} monthly values
+                - **History range:** {result['history_start']:%b %Y} – {result['history_end']:%b %Y}
+                - **Holdout:** last {holdout_months or 0} months; MAE {_fmt(mae, '.2f')} {res_unit}, RMSE {_fmt(rmse, '.2f')} {res_unit}, MAPE {'—' if r2 is None else f'{r2:.1f}%'}
+                - **Convergence reported:** {'Yes' if result.get('converged') else ('Unknown' if result.get('converged') is None else 'No')}
+                """
+            )
+            if mape is not None and mape > 20:
+                st.warning(
+                    f"Holdout MAPE is {mape:.1f}%, which is high. Treat the forecast as an exploratory statistical projection rather than a precise operational prediction."
+                )
+            st.caption(
+                "Holdout metrics are measured on the last 12 months before the final refit. They are performance diagnostics for this series, not a guarantee of future accuracy."
+            )
+
+    with st.expander("Methodology & limitations for this forecast", expanded=False):
+        st.markdown(
+            """
+            **What is being forecast.** Monthly means of the selected variable, aggregated from daily NASA POWER values for the selected location.
+            The model is a seasonal ARIMA (SARIMAX) fitted with `statsmodels`; it captures autocorrelation and repeating seasonal structure in the historical monthly series.
+
+            **How to read the chart.** The teal line is observed history (last N months selected on the sidebar). The dashed amber line is the forecast mean for future months after the last observed month. The shaded area is the 95% prediction interval from the fitted model. Wider intervals mean more uncertainty.
+
+            **Evaluation.** Before fitting the final model on all available months, the last 12 months are held out and predicted. MAE, RMSE and MAPE are computed against those held-out observations. MAPE is omitted when actual values are zero or non-finite.
+
+            **Important limits.** Monthly averaging smooths out daily and hourly wind variability. SARIMA assumes a stable linear/seasonal structure estimated from the past; it cannot anticipate unusual weather, measurement changes, climate regime shifts or site changes. Forecast error can be large for wind variables. This tool is for statistical exploration and learning; do not use it as a bankable energy-yield or operational forecasting system.
+            """
+        )
+
+ui.render_footer("NASA POWER daily data · SARIMA Forecasting")

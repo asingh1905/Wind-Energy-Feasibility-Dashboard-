@@ -1,718 +1,476 @@
-# Energy Production Dashboard
+from __future__ import annotations
 
-import streamlit as st
-import pandas as pd
+import calendar
+import sys
+from pathlib import Path
+
 import numpy as np
-import plotly.express as px
+import pandas as pd
 import plotly.graph_objects as go
-from datetime import datetime
-from typing import Dict, List
+from plotly.subplots import make_subplots
+import streamlit as st
 
-# Import data utilities
-from utils.data_loader import load_wind_data, get_location_list
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-# Configure page
-st.set_page_config(
-    page_title="Energy Production Dashboard", 
-    layout="wide",
-    initial_sidebar_state="expanded"
+from utils import ui
+from utils.data_loader import (
+    export_dataframe,
+    get_available_heights,
+    get_available_years,
+    get_location_list,
+)
+from utils.energy import (
+    TERRAIN_ALPHA,
+    TURBINE_SPECS,
+    estimate_city_production,
+    turbine_power_curve_data,
+    turbine_spec_table,
 )
 
-# Initialize session state
-def initialize_session_state():
-    """Initialize session state variables."""
-    if 'production_initialized' not in st.session_state:
-        st.session_state.production_initialized = True
+ui.configure_page("Energy Production", "⚡")
+df = ui.load_data_or_stop()
+cities = get_location_list(df)
+heights = get_available_heights(df)
+years = get_available_years(df)
 
-initialize_session_state()
-
-# Load data with caching
-@st.cache_data(ttl=3600, show_spinner=False)
-def load_and_process_production_data():
-    """Load and prepare wind data for energy production analysis."""
-    try:
-        data = load_wind_data()
-        df = data.copy()
-        df['date'] = pd.to_datetime(df['date'], errors='coerce')
-        df = df.dropna(subset=['date'])
-        df['year'] = df['date'].dt.year.astype('Int64')
-        df['month'] = df['date'].dt.month
-        df['month_name'] = df['date'].dt.strftime('%B')
-        return df
-    except Exception as e:
-        st.error(f"Error loading data: {str(e)}")
-        return pd.DataFrame()
-
-@st.cache_data(ttl=3600, show_spinner=False) 
-def get_production_metadata(df):
-    """Get metadata for production analysis."""
-    if df.empty:
-        return [], []
-    
-    cities = get_location_list(df)
-    years = sorted([int(y) for y in df['year'].dropna().unique() if y > 1900])
-    return cities, years
-
-# Optimized Wind Energy Calculator
-class WindEnergyCalculator:
-    """
-    Optimized wind energy production calculator.
-    
-    Sources:
-    - Wind Power Formula: P = 0.5 × ρ × A × v³ (Basic wind energy physics)
-    - Power Law: v_h = v_r × (h/h_r)^α (IEC 61400-12-1 Standard)
-    - Capacity Factor: CF = Actual Energy / (Rated Power × Hours) × 100%
-    """
-    
-    def __init__(self):
-        # Optimized turbine database - essential models only
-        self.turbine_models = {
-            '1.5MW Turbine': {
-                'rated_power': 1500,  # kW
-                'rotor_diameter': 82,  # meters
-                'hub_height': 80,  # meters
-                'cut_in': 3.0,  # m/s
-                'rated_speed': 12.0,  # m/s
-                'cut_out': 25.0,  # m/s
-            },
-            '2.0MW Turbine': {
-                'rated_power': 2000,  # kW
-                'rotor_diameter': 90,  # meters
-                'hub_height': 85,  # meters
-                'cut_in': 3.0,  # m/s
-                'rated_speed': 12.5,  # m/s
-                'cut_out': 25.0,  # m/s
-            },
-            '3.0MW Turbine': {
-                'rated_power': 3000,  # kW
-                'rotor_diameter': 112,  # meters
-                'hub_height': 90,  # meters
-                'cut_in': 3.0,  # m/s
-                'rated_speed': 13.0,  # m/s
-                'cut_out': 25.0,  # m/s
-            }
-        }
-        
-        # Terrain types for height adjustment
-        self.terrain_alpha = {
-            'water': 0.10,
-            'open': 0.15,
-            'rough': 0.25,
-            'urban': 0.35
-        }
-    
-    def calculate_power_output(self, wind_speed: float, turbine_model: str) -> float:
-        """
-        Calculate power output using optimized power curve.
-        
-        Args:
-            wind_speed: Wind speed at hub height (m/s)
-            turbine_model: Selected turbine model
-            
-        Returns:
-            Power output in kW
-        """
-        if turbine_model not in self.turbine_models:
-            turbine_model = '2.0MW Turbine'
-        
-        specs = self.turbine_models[turbine_model]
-        
-        # Handle operational limits
-        if wind_speed < specs['cut_in'] or wind_speed > specs['cut_out']:
-            return 0.0
-        
-        # Power calculation: cubic relationship until rated speed
-        if wind_speed <= specs['rated_speed']:
-            power_ratio = ((wind_speed - specs['cut_in']) / 
-                          (specs['rated_speed'] - specs['cut_in'])) ** 3
-            return specs['rated_power'] * power_ratio
-        
-        # Constant rated power between rated and cut-out
-        return specs['rated_power']
-    
-    def adjust_wind_speed_for_height(self, wind_speed: float, from_height: float, 
-                                   to_height: float, terrain: str = 'open') -> float:
-        """
-        Adjust wind speed from measurement height to hub height using power law.
-        
-        Args:
-            wind_speed: Measured wind speed (m/s)
-            from_height: Measurement height (m)
-            to_height: Target hub height (m)
-            terrain: Terrain type
-            
-        Returns:
-            Adjusted wind speed at hub height (m/s)
-        """
-        alpha = self.terrain_alpha.get(terrain, 0.15)
-        
-        if from_height <= 0 or to_height <= 0 or wind_speed < 0:
-            return wind_speed
-        
-        adjusted_speed = wind_speed * ((to_height / from_height) ** alpha)
-        return max(0, min(50, adjusted_speed))
-    
-    def calculate_capacity_factor(self, actual_energy_mwh: float, rated_power_mw: float, 
-                                hours: int) -> float:
-        """Calculate capacity factor percentage."""
-        if rated_power_mw <= 0 or hours <= 0:
-            return 0.0
-        
-        max_possible_energy = rated_power_mw * hours
-        capacity_factor = (actual_energy_mwh / max_possible_energy) * 100
-        
-        return max(0, min(100, capacity_factor))
-
-# Initialize calculator
-wind_calc = WindEnergyCalculator()
-
-# Load data
-df = load_and_process_production_data()
-cities, years = get_production_metadata(df)
-
-# Check if data available
-if df.empty or not cities:
-    st.error("No wind data available. Please check your data source.")
+if df.empty or not cities or not heights:
+    st.error("The dataset does not contain usable observations for energy estimates.")
     st.stop()
 
-# Main dashboard
-st.markdown('<h1 style="text-align: center;">Wind Energy Production Dashboard</h1>', unsafe_allow_html=True)
-st.markdown('<h3 style="text-align: center;">Energy Production Analysis & Performance Assessment</h3>', unsafe_allow_html=True)
-st.markdown("---")
-
-# Sidebar configuration
 with st.sidebar:
-    st.title("Configuration")
-    
-    # Location selection
-    st.subheader("Location")
-    analysis_type = st.radio("Analysis Type", ["Single Location", "Compare Locations"], key="prod_analysis")
-    
-    if analysis_type == "Single Location":
-        selected_cities = [st.selectbox("Select Location", cities, key="prod_city")]
+    st.markdown("### Plant configuration")
+    mode = st.radio("Study mode", ["Single location", "Compare locations"], key="energy_mode")
+    if mode == "Single location":
+        selected_locations = [
+            st.selectbox(
+                "Location",
+                cities,
+                index=cities.index("Silchar") if "Silchar" in cities else 0,
+                key="energy_single_loc",
+            )
+        ]
     else:
-        selected_cities = st.multiselect("Select Locations (max 5)", cities, 
-                                       default=cities[:3] if len(cities) >= 3 else [cities[0]], 
-                                       max_selections=5, key="prod_cities")
-    
-    # Wind farm configuration
-    st.subheader("Wind Farm Setup")
-    turbine_model = st.selectbox("Turbine Model", 
-                               list(wind_calc.turbine_models.keys()), 
-                               index=1, key="prod_turbine")
-    
-    num_turbines = st.number_input("Number of Turbines", min_value=1, max_value=100, 
-                                 value=20, key="prod_num_turbines")
-    
-    # Wind data configuration
-    st.subheader("Wind Data")
-    measurement_height = st.selectbox("Measurement Height", 
-                                    ["10m", "50m", "100m"], 
-                                    index=1, key="prod_height")
-    
-    terrain_type = st.selectbox("Terrain Type",
-                              ["water", "open", "rough", "urban"],
-                              index=1, key="prod_terrain")
-    
-    # Time period
-    st.subheader("Time Period")
-    if years:
-        selected_year = st.selectbox("Analysis Year", years, 
-                                   index=len(years)-1, key="prod_year")
-        filter_data = df[df['year'] == selected_year]
-    else:
-        filter_data = df
-
-# Data validation
-if not selected_cities:
-    st.warning("Please select at least one location.")
-    st.stop()
-
-# Filter data for selected cities
-city_data = filter_data[filter_data['location'].isin(selected_cities)].copy()
-
-if city_data.empty:
-    st.error("No data available for selected criteria.")
-    st.stop()
-
-# Get measurement height and wind speed column
-height_num = int(measurement_height.replace('m', ''))
-wind_speed_col = f"wind_speed_{measurement_height}"
-
-if wind_speed_col not in city_data.columns:
-    st.error(f"Wind speed data for {measurement_height} not available.")
-    st.stop()
-
-# Get turbine specifications
-turbine_specs = wind_calc.turbine_models[turbine_model]
-rated_power_mw = (turbine_specs['rated_power'] * num_turbines) / 1000
-
-# Display turbine info
-st.sidebar.info(f"""
-**Turbine Specifications:**
-- Power: {turbine_specs['rated_power']:,} kW
-- Rotor: {turbine_specs['rotor_diameter']} m
-- Hub Height: {turbine_specs['hub_height']} m
-- Cut-in: {turbine_specs['cut_in']} m/s
-- Rated: {turbine_specs['rated_speed']} m/s
-- Cut-out: {turbine_specs['cut_out']} m/s
-
-**Wind Farm Total:**
-- Capacity: {rated_power_mw:.1f} MW
-- Turbines: {num_turbines}
-""")
-
-# Calculate production for each location
-production_summary = []
-
-for city in selected_cities:
-    city_subset = city_data[city_data['location'] == city].copy()
-    
-    if city_subset.empty:
-        continue
-    
-    # Adjust wind speed to hub height
-    city_subset['wind_speed_hub'] = city_subset[wind_speed_col].apply(
-        lambda ws: wind_calc.adjust_wind_speed_for_height(
-            ws, height_num, turbine_specs['hub_height'], terrain_type
+        selected_locations = st.multiselect(
+            "Locations (up to 5)",
+            cities,
+            default=cities[:2],
+            max_selections=5,
+            key="energy_multi_loc",
         )
-    )
-    
-    # Calculate power output
-    city_subset['single_turbine_power_kw'] = city_subset['wind_speed_hub'].apply(
-        lambda ws: wind_calc.calculate_power_output(ws, turbine_model)
-    )
-    
-    # Calculate total wind farm power and energy
-    city_subset['total_power_kw'] = city_subset['single_turbine_power_kw'] * num_turbines
-    city_subset['total_power_mw'] = city_subset['total_power_kw'] / 1000
-    
-    # Energy calculation (assuming hourly data)
-    city_subset['hourly_energy_mwh'] = city_subset['total_power_mw']
-    
-    # Calculate summary statistics
-    total_hours = len(city_subset)
-    total_energy_mwh = city_subset['hourly_energy_mwh'].sum()
-    
-    # Capacity factor
-    capacity_factor = wind_calc.calculate_capacity_factor(
-        total_energy_mwh, rated_power_mw, total_hours
-    )
-    
-    # Scale to annual if less than full year
-    if total_hours < 8760:
-        annual_energy_mwh = total_energy_mwh * (8760 / total_hours)
-    else:
-        annual_energy_mwh = total_energy_mwh
-    
-    # Calculate key performance metrics
-    avg_power_output_mw = city_subset['total_power_mw'].mean()
-    max_power_output_mw = city_subset['total_power_mw'].max()
-    
-    # Wind speed statistics
-    avg_wind_measured = city_subset[wind_speed_col].mean()
-    avg_wind_hub = city_subset['wind_speed_hub'].mean()
-    
-    production_summary.append({
-        'Location': city,
-        'Annual Energy (MWh)': annual_energy_mwh,
-        'Capacity Factor (%)': capacity_factor,
-        'Avg Power Output (MW)': avg_power_output_mw,
-        'Max Power Output (MW)': max_power_output_mw,
-        'Avg Wind Speed (m/s)': avg_wind_measured,
-        'Avg Hub Wind Speed (m/s)': avg_wind_hub,
-        'Operating Hours': total_hours,
-        'Energy Yield (MWh/MW)': annual_energy_mwh / rated_power_mw if rated_power_mw > 0 else 0
-    })
 
-# Create summary dataframe
-summary_df = pd.DataFrame(production_summary)
+    turbine_name = st.selectbox(
+        "Turbine model",
+        list(TURBINE_SPECS.keys()),
+        index=list(TURBINE_SPECS.keys()).index("2.0 MW"),
+        key="energy_turbine",
+    )
+    n_turbines = st.slider("Turbines in farm", 1, 100, 20, key="energy_n_turbines")
+    selected_height = st.selectbox(
+        "Measured wind-speed height",
+        heights,
+        index=heights.index("50m") if "50m" in heights else 0,
+        key="energy_height",
+        help="Daily measured wind speed is extrapolated from this height to the turbine hub height.",
+    )
+    terrain = st.selectbox(
+        "Terrain / shear setting",
+        list(TERRAIN_ALPHA.keys()),
+        index=list(TERRAIN_ALPHA.keys()).index("Open flat terrain"),
+        key="energy_terrain",
+        help="Empirical Hellmann wind-profile exponent used for height extrapolation.",
+    )
+    period_choice = st.selectbox(
+        "Analysis period",
+        ["All available years (annual average)"] + [str(y) for y in sorted(years, reverse=True)],
+        key="energy_period",
+    )
 
-if summary_df.empty:
-    st.error("No production data calculated. Check your inputs.")
+    with st.expander("Loss assumptions (optional)", expanded=False):
+        availability_pct = st.slider("Availability (%)", 80.0, 100.0, 100.0, 0.5, key="energy_availability")
+        wake_loss_pct = st.slider("Wake losses (%)", 0.0, 25.0, 0.0, 0.5, key="energy_wake")
+        other_loss_pct = st.slider("Electrical / other losses (%)", 0.0, 20.0, 0.0, 0.5, key="energy_other")
+        st.caption("Defaults are gross (no losses). Adjust these only when you want a loss-adjusted screening estimate.")
+
+    use_density = st.toggle(
+        "Apply air-density correction",
+        value=True,
+        key="energy_density",
+        help="Scales wind speed by (ρ / 1.225)^(1/3) before evaluating the power curve.",
+    )
+    st.divider()
+    st.caption(
+        "Estimates are screening-level calculations using daily NASA POWER wind speeds, a simplified turbine curve, "
+        "and no site calibration. They are not bankable yield assessments."
+    )
+
+if not selected_locations:
+    st.info("Select at least one location in the sidebar to calculate energy output.")
     st.stop()
 
-# Display results
-st.subheader("Wind Farm Performance Summary")
+base_speed_col = f"wind_speed_{selected_height}"
+if base_speed_col not in df.columns:
+    st.error(f"Column `{base_speed_col}` is not available.")
+    st.stop()
 
-if analysis_type == "Single Location":
-    city_results = summary_df.iloc[0]
-    
-    col1, col2, col3, col4, col5 = st.columns(5)
-    
-    with col1:
-        st.metric("Annual Energy", 
-                f"{city_results['Annual Energy (MWh)']:,.0f} MWh")
-    
-    with col2:
-        st.metric("Capacity Factor", 
-                f"{city_results['Capacity Factor (%)']:.1f}%")
-    
-    with col3:
-        st.metric("Average Power", 
-                f"{city_results['Avg Power Output (MW)']:.1f} MW")
-    
-    with col4:
-        st.metric("Wind Farm Capacity", 
-                f"{rated_power_mw:.1f} MW")
-    
-    with col5:
-        st.metric("Energy Yield", 
-                f"{city_results['Energy Yield (MWh/MW)']:,.0f} MWh/MW")
+filtered_base = df[df["location"].isin(selected_locations)]
+period_label = period_choice
+if period_choice != "All available years (annual average)":
+    filtered_base = filtered_base[filtered_base["year"] == int(period_choice)]
 
+if filtered_base.empty:
+    st.warning("No records match the selected period and locations.")
+    st.stop()
+
+results = []
+for loc in selected_locations:
+    city_df = filtered_base[filtered_base["location"] == loc]
+    res = estimate_city_production(
+        city_df,
+        wind_column=base_speed_col,
+        turbine_name=turbine_name,
+        n_turbines=n_turbines,
+        measurement_height=selected_height,
+        terrain=terrain,
+        use_density=use_density,
+        availability_pct=availability_pct,
+        wake_loss_pct=wake_loss_pct,
+        other_loss_pct=other_loss_pct,
+    )
+    if res is not None:
+        res["location"] = loc
+        results.append(res)
+
+if not results:
+    st.warning("No valid observations were available for the selected configuration.")
+    st.stop()
+
+results_by_loc = {r["location"]: r for r in results}
+primary = results[0]
+first_res_days = primary["valid_days"]
+start_date = min(r["start_date"] for r in results)
+end_date = max(r["end_date"] for r in results)
+loss_factor = primary["loss_factor"]
+alpha = primary["alpha"]
+spec = TURBINE_SPECS[turbine_name]
+
+ui.hero(
+    "Wind farm energy estimates",
+    (
+        f"{n_turbines} × {turbine_name} turbine(s) extrapolated from {selected_height} measurements "
+        f"to {spec['hub_height_m']:.0f} m hub height · {period_label}. "
+        f"{len(results)} location(s) evaluated across {start_date:%d %b %Y} – {end_date:%d %b %Y}."
+    ),
+    "Screening estimate · explicit assumptions",
+)
+
+total_capacity_mw = sum(r["installed_capacity_mw"] for r in results)
+total_energy_mwh = sum(r["annual_energy_mwh"] for r in results)
+mean_cf = float(np.mean([r["capacity_factor_pct"] for r in results]))
+mean_hub_speed = float(np.mean([r["avg_hub_speed_ms"] for r in results]))
+best_result = max(results, key=lambda r: r["capacity_factor_pct"])
+
+if len(results) == 1:
+    ui.metric_cards(
+        [
+            {"label": "Installed capacity", "value": f"{primary['installed_capacity_mw']:.1f} MW", "help": f"{n_turbines} × {turbine_name} turbines."},
+            {"label": "Average farm output", "value": f"{primary['avg_power_mw']:.2f} MW", "help": f"Mean daily farm power after the selected loss factor; mean hub-height wind {primary['avg_hub_speed_ms']:.2f} m/s."},
+            {"label": "Capacity factor", "value": f"{primary['capacity_factor_pct']:.1f}%", "help": "Average power divided by installed capacity."},
+            {"label": "Annualised energy", "value": f"{primary['annual_energy_mwh']:,.0f} MWh", "help": "Mean power × 8760 hours/year; not directly summed from a single calendar year unless the period is a full year."},
+        ]
+    )
 else:
-    col1, col2, col3, col4 = st.columns(4)
-    
-    with col1:
-        st.metric("Locations Compared", len(selected_cities))
-    
-    with col2:
-        st.metric("Total Energy", 
-                f"{summary_df['Annual Energy (MWh)'].sum():,.0f} MWh")
-    
-    with col3:
-        st.metric("Best Capacity Factor", 
-                f"{summary_df['Capacity Factor (%)'].max():.1f}%")
-    
-    with col4:
-        st.metric("Average CF", 
-                f"{summary_df['Capacity Factor (%)'].mean():.1f}%")
+    ui.metric_cards(
+        [
+            {"label": "Locations", "value": str(len(results)), "help": "Locations compared with the same turbine and loss assumptions."},
+            {"label": "Total capacity", "value": f"{total_capacity_mw:.1f} MW", "help": "Sum of installed capacity across selected locations."},
+            {"label": "Best location", "value": str(best_result["location"]), "help": f"Highest capacity factor: {best_result['capacity_factor_pct']:.1f}% (mean across locations: {mean_cf:.1f}%)."},
+            {"label": "Total annual energy", "value": f"{total_energy_mwh:,.0f} MWh", "help": "Sum of location annualised energy at 8760 h/year."},
+        ]
+    )
+ui.caption(
+    f"Mean hub-height wind: {mean_hub_speed:.2f} m/s · loss factor: {loss_factor * 100:.1f}% · "
+    f"air-density correction {'on' if use_density else 'off'} · alpha = {alpha:.2f} ({terrain}) · "
+    f"{primary['valid_days']:,} days analysed for {primary['location']} "
+    f"({primary['start_date']:%d %b %Y} – {primary['end_date']:%d %b %Y})."
+)
+if len(results) == 1 and first_res_days < 365 and period_choice != "All available years (annual average)":
+    ui.note(
+        f"The selected period contains {first_res_days} days of valid data (less than a full year). "
+        "Annualised energy assumes the average output over those days continues for 8760 hours/year; interpret it with caution.",
+        warning=True,
+    )
 
-# Detailed results table
-st.subheader("Detailed Performance Results")
-st.dataframe(summary_df.round(2), use_container_width=True)
+months_short = [calendar.month_abbr[m] for m in range(1, 13)]
 
-# Analysis tabs - simplified to 3 essential tabs
-tab1, tab2, tab3 = st.tabs([
-    "Production Analysis", 
-    "Power Curves & Performance", 
-    "Location Comparison"
-])
+tab_perf, tab_month, tab_curve, tab_method = st.tabs(
+    ["Plant performance", "Monthly profile", "Power curve & inputs", "Methodology & export"]
+)
 
-with tab1:
-    st.subheader("Energy Production Analysis")
-    
-    if analysis_type == "Single Location":
-        city = selected_cities[0]
-        city_subset = city_data[city_data['location'] == city].copy()
-        
-        # Add calculated columns
-        city_subset['wind_speed_hub'] = city_subset[wind_speed_col].apply(
-            lambda ws: wind_calc.adjust_wind_speed_for_height(
-                ws, height_num, turbine_specs['hub_height'], terrain_type
+with tab_perf:
+    ui.section_title("Location summary")
+    summary_rows = []
+    for res in results:
+        summary_rows.append(
+            {
+                "Location": res["location"],
+                "Turbine": res["turbine_name"],
+                "Turbines": res["n_turbines"],
+                "Capacity (MW)": round(res["installed_capacity_mw"], 2),
+                "Measured height": f"{res['measurement_height_m']:.0f} m",
+                "Hub height": f"{res['hub_height_m']:.0f} m",
+                "Mean hub wind (m/s)": round(res["avg_hub_speed_ms"], 2),
+                "Average power (MW)": round(res["avg_power_mw"], 2),
+                "Capacity factor (%)": round(res["capacity_factor_pct"], 2),
+                "Annualised energy (MWh)": round(res["annual_energy_mwh"], 1),
+                "Full-load hours (h/yr)": round(res["equivalent_full_load_hours"], 1),
+                "Days analysed": res["valid_days"],
+                "Period": f"{res['start_date']:%Y-%m-%d} – {res['end_date']:%Y-%m-%d}",
+            }
+        )
+    summary_df = pd.DataFrame(summary_rows)
+    st.dataframe(summary_df, width="stretch", hide_index=True, key="energy_summary_table")
+    ui.caption(
+        "Capacity factor = mean farm power / installed capacity × 100%. Annualised energy = mean farm power × 8760 h. "
+        "Full-load hours = annualised energy / installed capacity. All values reflect the sidebar configuration."
+    )
+
+    if len(results) > 1:
+        ranking = summary_df.sort_values("Capacity factor (%)")
+        fig_cf = go.Figure(
+            go.Bar(
+                x=ranking["Capacity factor (%)"],
+                y=ranking["Location"],
+                orientation="h",
+                marker=dict(color=ui.sequential_colors(ranking["Capacity factor (%)"]), line=dict(width=0)),
+                text=[f"{v:.1f}%" for v in ranking["Capacity factor (%)"]],
+                textposition="outside",
+                cliponaxis=False,
+                hovertemplate="%{y}<br>Capacity factor: %{x:.2f}%<extra></extra>",
             )
         )
-        city_subset['total_power_mw'] = city_subset['wind_speed_hub'].apply(
-            lambda ws: wind_calc.calculate_power_output(ws, turbine_model) * num_turbines / 1000
-        )
-        
-        # Monthly production pattern
-        if not city_subset.empty:
-            monthly_data = city_subset.groupby('month_name').agg({
-                'total_power_mw': 'mean',
-                'wind_speed_hub': 'mean'
-            }).reset_index()
-            
-            # Ensure correct month order
-            month_order = ['January', 'February', 'March', 'April', 'May', 'June',
-                          'July', 'August', 'September', 'October', 'November', 'December']
-            monthly_data['month_name'] = pd.Categorical(monthly_data['month_name'], categories=month_order, ordered=True)
-            monthly_data = monthly_data.sort_values('month_name')
-            
-            # Monthly power output chart
-            fig_monthly = px.bar(monthly_data, x='month_name', y='total_power_mw',
-                               title=f"Average Monthly Power Output - {city}",
-                               labels={'total_power_mw': 'Average Power (MW)', 'month_name': 'Month'},
-                               color='total_power_mw',
-                               color_continuous_scale='Viridis')
-            st.plotly_chart(fig_monthly, use_container_width=True)
-            
-            # Power output vs wind speed scatter (sample for performance)
-            sample_size = min(1000, len(city_subset))
-            sample_data = city_subset.sample(sample_size) if len(city_subset) > sample_size else city_subset
-            
-            fig_scatter = px.scatter(sample_data, 
-                                   x='wind_speed_hub', y='total_power_mw',
-                                   title=f"Power Output vs Wind Speed - {city}",
-                                   labels={'wind_speed_hub': 'Hub Wind Speed (m/s)', 
-                                         'total_power_mw': 'Power Output (MW)'},
-                                   opacity=0.6,
-                                   color='total_power_mw',
-                                   color_continuous_scale='Plasma')
-            st.plotly_chart(fig_scatter, use_container_width=True)
-            
-            # Wind speed distribution
-            fig_wind_dist = px.histogram(city_subset, x='wind_speed_hub', nbins=30,
-                                       title=f"Hub Height Wind Speed Distribution - {city}",
-                                       labels={'wind_speed_hub': 'Wind Speed at Hub Height (m/s)', 
-                                             'count': 'Frequency'},
-                                       marginal="box")
-            st.plotly_chart(fig_wind_dist, use_container_width=True)
-        else:
-            st.warning(f"No data available for {city}")
-    
+        fig_cf.update_layout(xaxis_title="Capacity factor (%)", xaxis=dict(range=[0, float(ranking["Capacity factor (%)"].max()) * 1.22]))
+        ui.style_figure(fig_cf, height=max(330, len(results) * 50 + 120), legend=False, hovermode="closest")
+        fig_cf.update_yaxes(automargin=True)
+        fig_cf.update_layout(margin=dict(l=10, r=24, t=20, b=30))
+        ui.section_title("Capacity-factor comparison")
+        ui.plotly_chart(fig_cf, key="energy_cf_ranking")
+        ui.caption("Higher capacity factor means a greater share of installed capacity is produced on average. Values are gross or loss-adjusted according to the sidebar settings.")
     else:
-        # Multi-location comparison
-        fig_comparison = px.bar(summary_df, x='Location', y='Annual Energy (MWh)',
-                              color='Capacity Factor (%)', 
-                              title="Annual Energy Production Comparison",
-                              color_continuous_scale='RdYlGn')
-        st.plotly_chart(fig_comparison, use_container_width=True)
-        
-        # Capacity factor comparison
-        fig_cf = px.bar(summary_df, x='Location', y='Capacity Factor (%)',
-                       title="Capacity Factor Comparison",
-                       color='Capacity Factor (%)',
-                       color_continuous_scale='RdYlGn')
-        fig_cf.add_hline(y=35, line_dash="dash", line_color="red", 
-                        annotation_text="Good Site Threshold (35%)")
-        st.plotly_chart(fig_cf, use_container_width=True)
-
-with tab2:
-    st.subheader("Turbine Power Curve & Performance")
-    
-    # Generate power curve data
-    wind_speeds = np.arange(0, 30, 0.5)
-    power_outputs = [wind_calc.calculate_power_output(ws, turbine_model) for ws in wind_speeds]
-    
-    curve_df = pd.DataFrame({
-        'Wind Speed (m/s)': wind_speeds,
-        'Power Output (kW)': power_outputs,
-        'Power Output (MW)': np.array(power_outputs) / 1000
-    })
-    
-    # Power curve chart
-    fig_curve = px.line(curve_df, x='Wind Speed (m/s)', y='Power Output (kW)',
-                       title=f"Power Curve - {turbine_model}",
-                       labels={'Power Output (kW)': 'Single Turbine Power Output (kW)'})
-    
-    # Add operating regions
-    fig_curve.add_vline(x=turbine_specs['cut_in'], line_dash="dash", line_color="green",
-                       annotation_text=f"Cut-in ({turbine_specs['cut_in']} m/s)")
-    fig_curve.add_vline(x=turbine_specs['rated_speed'], line_dash="dash", line_color="orange",
-                       annotation_text=f"Rated ({turbine_specs['rated_speed']} m/s)")
-    fig_curve.add_vline(x=turbine_specs['cut_out'], line_dash="dash", line_color="red",
-                       annotation_text=f"Cut-out ({turbine_specs['cut_out']} m/s)")
-    
-    st.plotly_chart(fig_curve, use_container_width=True)
-    
-    # Wind farm total power curve
-    curve_df['Total Farm Power (MW)'] = curve_df['Power Output (MW)'] * num_turbines
-    
-    fig_farm_curve = px.line(curve_df, x='Wind Speed (m/s)', y='Total Farm Power (MW)',
-                           title=f"Wind Farm Power Curve ({num_turbines} Turbines)",
-                           labels={'Total Farm Power (MW)': 'Total Wind Farm Power (MW)'})
-    fig_farm_curve.add_hline(y=rated_power_mw, line_dash="dash", line_color="red",
-                           annotation_text=f"Rated Capacity ({rated_power_mw:.1f} MW)")
-    st.plotly_chart(fig_farm_curve, use_container_width=True)
-    
-    # Performance metrics
-    col1, col2 = st.columns(2)
-    
-    with col1:
-        st.subheader("Turbine Performance")
-        rotor_area = np.pi * (turbine_specs['rotor_diameter']/2)**2
-        specific_power = (turbine_specs['rated_power'] * 1000) / rotor_area
-        
-        perf_data = {
-            'Metric': ['Rotor Swept Area', 'Specific Power', 'Cut-in Wind Speed', 
-                      'Rated Wind Speed', 'Cut-out Wind Speed'],
-            'Value': [
-                f"{rotor_area:.0f} m²",
-                f"{specific_power:.0f} W/m²",
-                f"{turbine_specs['cut_in']} m/s",
-                f"{turbine_specs['rated_speed']} m/s",
-                f"{turbine_specs['cut_out']} m/s"
-            ]
-        }
-        st.dataframe(pd.DataFrame(perf_data), use_container_width=True)
-    
-    with col2:
-        st.subheader("Wind Farm Performance")
-        if not summary_df.empty:
-            avg_cf = summary_df['Capacity Factor (%)'].mean()
-            
-            # Performance rating
-            if avg_cf >= 40:
-                rating = "Excellent"
-            elif avg_cf >= 30:
-                rating = "Good"
-            elif avg_cf >= 20:
-                rating = "Fair"
-            else:
-                rating = "Poor"
-            
-            st.metric("Average Capacity Factor", f"{avg_cf:.1f}%")
-            st.metric("Performance Rating", rating)
-            st.metric("Total Annual Energy", f"{summary_df['Annual Energy (MWh)'].sum():,.0f} MWh")
-
-with tab3:
-    st.subheader("Location Performance Comparison")
-    
-    if len(selected_cities) > 1:
-        # Capacity factor vs wind speed relationship
-        fig_cf_wind = px.scatter(summary_df, x='Avg Hub Wind Speed (m/s)', y='Capacity Factor (%)',
-                               color='Location', size='Annual Energy (MWh)',
-                               title="Capacity Factor vs Average Wind Speed",
-                               hover_data=['Location', 'Energy Yield (MWh/MW)'])
-        fig_cf_wind.add_vline(x=turbine_specs['rated_speed'], line_dash="dash", line_color="red",
-                             annotation_text="Turbine Rated Speed")
-        st.plotly_chart(fig_cf_wind, use_container_width=True)
-        
-        # Performance ranking table
-        st.subheader("Location Ranking")
-        
-        ranking_metric = st.selectbox("Rank by:", 
-                                   ["Capacity Factor (%)", "Annual Energy (MWh)", "Energy Yield (MWh/MW)"], 
-                                   key="ranking_metric")
-        
-        ranked_df = summary_df.sort_values(ranking_metric, ascending=False).reset_index(drop=True)
-        ranked_df.index += 1
-        ranked_df.index.name = 'Rank'
-        
-        # Display ranking
-        display_cols = ['Location', ranking_metric, 'Avg Hub Wind Speed (m/s)']
-        st.dataframe(ranked_df[display_cols].round(2), use_container_width=True)
-        
-        # Best vs worst comparison
-        if len(ranked_df) >= 2:
-            best_location = ranked_df.iloc[0]
-            worst_location = ranked_df.iloc[-1]
-            
-            col1, col2 = st.columns(2)
-            
-            with col1:
-                st.success(f"""
-                **Best Performing Location:**
-                - {best_location['Location']}
-                - {ranking_metric}: {best_location[ranking_metric]:.1f}
-                - Avg Wind Speed: {best_location['Avg Hub Wind Speed (m/s)']:.1f} m/s
-                """)
-            
-            with col2:
-                st.warning(f"""
-                **Lowest Performing Location:**
-                - {worst_location['Location']}
-                - {ranking_metric}: {worst_location[ranking_metric]:.1f}
-                - Avg Wind Speed: {worst_location['Avg Hub Wind Speed (m/s)']:.1f} m/s
-                """)
-    
-    else:
-        st.info("Select multiple locations to enable comparison analysis.")
-    
-    # Industry benchmarks
-    st.subheader("Industry Benchmarks")
-    
-    avg_cf = summary_df['Capacity Factor (%)'].mean()
-    
-    benchmark_data = pd.DataFrame({
-        'Technology': ['Your Wind Farm', 'Onshore Wind (Excellent)', 'Onshore Wind (Good)', 
-                      'Onshore Wind (Average)', 'Solar PV', 'Natural Gas'],
-        'Typical Capacity Factor (%)': [avg_cf, 45, 35, 25, 25, 85],
-        'Performance Level': ['Current', 'Best Sites', 'Good Sites', 'Average Sites', 'Reference', 'Reference']
-    })
-    
-    fig_benchmark = px.bar(benchmark_data, x='Technology', y='Typical Capacity Factor (%)',
-                         color='Performance Level',
-                         title="Capacity Factor Benchmarking")
-    st.plotly_chart(fig_benchmark, use_container_width=True)
-
-# Export functionality
-st.subheader("Export Results")
-
-col1, col2 = st.columns(2)
-
-with col1:
-    if st.button("Export Summary"):
-        csv_data = summary_df.to_csv(index=False)
-        st.download_button(
-            "Download Summary CSV",
-            csv_data,
-            file_name=f"wind_production_summary_{datetime.now().strftime('%Y%m%d')}.csv",
-            mime="text/csv"
+        daily_power = primary["daily"]["power_mw"].dropna()
+        fig_hist = go.Figure(
+            go.Histogram(
+                x=daily_power,
+                nbinsx=40,
+                marker=dict(color="rgba(45, 212, 191, 0.72)", line=dict(color="#0b1120", width=0.5)),
+                hovertemplate="%{x:.2f} MW: %{y} days<extra></extra>",
+            )
         )
+        if not daily_power.empty:
+            fig_hist.add_vline(x=float(daily_power.mean()), line=dict(color=ui.PALETTE["amber"], width=2, dash="dash"), annotation_text=f"Mean {daily_power.mean():.2f} MW", annotation_position="top")
+        fig_hist.update_layout(xaxis_title="Farm power output (MW)", yaxis_title="Days")
+        ui.style_figure(fig_hist, height=350, legend=False, hovermode="closest")
+        ui.section_title("Distribution of daily farm power")
+        ui.plotly_chart(fig_hist, key="energy_power_hist")
+        ui.caption("Daily mean farm power over all analysed days before summing to annual energy. Each day is weighted equally.")
 
-with col2:
-    if st.button("Export Power Curve Data"):
-        wind_speeds = np.arange(0, 30, 0.5)
-        power_outputs = [wind_calc.calculate_power_output(ws, turbine_model) for ws in wind_speeds]
-        curve_data = pd.DataFrame({
-            'Wind Speed (m/s)': wind_speeds,
-            'Single Turbine Power (kW)': power_outputs,
-            'Wind Farm Power (MW)': np.array(power_outputs) * num_turbines / 1000
+with tab_month:
+    if len(results) > 1:
+        chosen_loc = st.selectbox("Location for monthly profile", [r["location"] for r in results], key="energy_month_loc")
+    else:
+        chosen_loc = results[0]["location"]
+    chosen = results_by_loc[chosen_loc]
+    monthly = chosen["monthly"].copy()
+    monthly["month_label"] = [calendar.month_abbr[int(m)] for m in monthly["month"]]
+
+    fig_month = make_subplots(specs=[[{"secondary_y": True}]])
+    fig_month.add_trace(
+        go.Bar(
+            x=monthly["month_label"],
+            y=monthly["avg_power_mw"],
+            name="Average farm power (MW)",
+            marker=dict(color="rgba(45, 212, 191, 0.72)", line=dict(width=0)),
+            hovertemplate="%{x}: %{y:.2f} MW<extra></extra>",
+        ),
+        secondary_y=False,
+    )
+    fig_month.add_trace(
+        go.Scatter(
+            x=monthly["month_label"],
+            y=monthly["avg_speed_hub_ms"],
+            name="Mean hub-height wind speed (m/s)",
+            mode="lines+markers",
+            line=dict(color=ui.PALETTE["amber"], width=2.6),
+            marker=dict(size=6),
+            hovertemplate="%{x}: %{y:.2f} m/s<extra></extra>",
+        ),
+        secondary_y=True,
+    )
+    fig_month.update_yaxes(title_text="Average farm power (MW)", secondary_y=False)
+    fig_month.update_yaxes(title_text="Mean hub-height wind speed (m/s)", secondary_y=True, showgrid=False)
+    fig_month.update_xaxes(title_text="Month")
+    ui.style_figure(fig_month, height=420, legend=True, hovermode="x unified")
+    fig_month.update_yaxes(title_text="Average farm power (MW)", secondary_y=False)
+    fig_month.update_yaxes(title_text="Mean hub-height wind speed (m/s)", secondary_y=True, showgrid=False)
+    ui.section_title(f"Monthly energy profile · {chosen_loc}")
+    ui.plotly_chart(fig_month, key="energy_monthly_profile")
+    ui.caption(
+        f"{chosen_loc} · {chosen['turbine_name']} × {chosen['n_turbines']} · {chosen['valid_days']:,} days analysed. "
+        "Monthly means are computed from daily output; missing months in a partial year are shown as zero."
+    )
+    st.dataframe(
+        monthly[["month_label", "days", "avg_speed_hub_ms", "avg_power_mw", "energy_mwh"]]
+        .rename(columns={
+            "month_label": "Month",
+            "days": "Days",
+            "avg_speed_hub_ms": "Mean hub wind (m/s)",
+            "avg_power_mw": "Average power (MW)",
+            "energy_mwh": "Energy in month (MWh)",
         })
-        
-        csv_curve = curve_data.to_csv(index=False)
-        st.download_button(
-            "Download Power Curve CSV",
-            csv_curve,
-            file_name=f"power_curve_{turbine_model.replace(' ', '_')}_{datetime.now().strftime('%Y%m%d')}.csv",
-            mime="text/csv"
+        .round(2),
+        width="stretch",
+        hide_index=True,
+        key="energy_monthly_table",
+    )
+
+with tab_curve:
+    curve_col1, curve_col2 = st.columns([1.0, 1.0], gap="large")
+    with curve_col1:
+        curve_df = turbine_power_curve_data(
+            spec_name=turbine_name,
+            max_speed=26.0,
+            air_density=1.225,
+            use_density=False,
+        )
+        fig_curve = go.Figure(
+            go.Scatter(
+                x=curve_df["wind_speed_ms"],
+                y=curve_df["power_kw"],
+                mode="lines",
+                line=dict(color=ui.PALETTE["teal"], width=2.8),
+                name="Single-turbine power curve",
+                fill="tozeroy",
+                fillcolor="rgba(45, 212, 191, 0.10)",
+                hovertemplate="%{x:.1f} m/s: %{y:.0f} kW<extra></extra>",
+            )
+        )
+        for value, label, color in [
+            (spec["cut_in_ms"], "Cut-in", ui.PALETTE["amber"]),
+            (spec["rated_speed_ms"], "Rated", ui.PALETTE["sky"]),
+            (spec["cut_out_ms"], "Cut-out", ui.PALETTE["rose"]),
+        ]:
+            fig_curve.add_shape(type="line", x0=value, x1=value, y0=0, y1=spec["rated_power_kw"] * 1.05, line=dict(color=color, width=1.3, dash="dash"))
+            fig_curve.add_annotation(x=value, y=spec["rated_power_kw"] * 1.08, text=f"{label} {value:g} m/s", showarrow=False, font=dict(size=11, color=color))
+        fig_curve.update_layout(xaxis_title="Wind speed at hub height (m/s)", yaxis_title="Power per turbine (kW)", yaxis=dict(range=[0, spec["rated_power_kw"] * 1.18]))
+        ui.style_figure(fig_curve, height=380, legend=False, hovermode="x unified")
+        ui.section_title("Single-turbine power curve")
+        ui.plotly_chart(fig_curve, key="energy_power_curve")
+        ui.caption(
+            f"{turbine_name} illustrative curve at standard air density (1.225 kg/m³): 0 below {spec['cut_in_ms']:g} m/s and at/above "
+            f"{spec['cut_out_ms']:g} m/s; cubic ramp between cut-in and {spec['rated_speed_ms']:g} m/s; rated power capped at {spec['rated_power_kw']/1000:.1f} MW."
         )
 
-# Technical notes
-with st.expander("Technical Notes & Calculation Methods"):
-    st.markdown(f"""
-    ### Calculation Methods
-    
-    **Wind Speed Height Adjustment:**
-    - Formula: v_hub = v_measured × (h_hub / h_measured)^α
-    - Alpha values by terrain:
-      - Water: 0.10 (very smooth)
-      - Open: 0.15 (agricultural, grassland)
-      - Rough: 0.25 (forests, suburbs)
-      - Urban: 0.35 (cities, industrial)
-    - Source: IEC 61400-12-1 Standard
-    
-    **Power Output Calculation:**
-    - Cubic relationship: P ∝ v³ between cut-in and rated wind speed
-    - Constant rated power between rated and cut-out wind speed
-    - Zero power below cut-in and above cut-out wind speeds
-    
-    **Capacity Factor:**
-    - Formula: CF = Actual Energy / (Rated Power × Hours) × 100%
-    - Represents turbine utilization efficiency
-    - Industry benchmark: 25-45% for onshore wind
-    
-    **Energy Yield:**
-    - Annual energy production per MW of installed capacity
-    - Useful metric for comparing different locations
-    - Typical range: 2,000-4,000 MWh/MW/year
-    
-    ### Current Analysis Configuration
-    - **Turbine Model:** {turbine_model}
-    - **Number of Turbines:** {num_turbines}
-    - **Total Capacity:** {rated_power_mw:.1f} MW
-    - **Analysis Year:** {selected_year if years else 'All available data'}
-    - **Measurement Height:** {measurement_height}
-    - **Hub Height:** {turbine_specs['hub_height']} m
-    - **Terrain Type:** {terrain_type.title()}
-    
-    ### Key Assumptions
-    - Hourly wind data intervals
-    - No wake effects between turbines (simplified)
-    - 100% turbine availability (no maintenance downtime)
-    - Standard atmospheric conditions
-    - No grid curtailment or transmission losses
-    """)
+    with curve_col2:
+        if len(results) > 1:
+            scatter_loc = st.selectbox("Location for speed–power scatter", [r["location"] for r in results], key="energy_scatter_loc")
+        else:
+            scatter_loc = results[0]["location"]
+        scatter_res = results_by_loc[scatter_loc]
+        daily = scatter_res["daily"]
+        if len(daily) > 1600:
+            daily = daily.sample(1600, random_state=42)
+        fig_scatter = go.Figure(
+            go.Scatter(
+                x=daily["wind_speed_hub_ms"],
+                y=daily["power_mw"],
+                mode="markers",
+                marker=dict(color="rgba(45, 212, 191, 0.55)", size=5, line=dict(width=0)),
+                hovertemplate="Hub wind: %{x:.2f} m/s<br>Farm power: %{y:.2f} MW<extra></extra>",
+                name="Daily values",
+            )
+        )
+        fig_scatter.update_layout(xaxis_title="Hub-height wind speed (m/s)", yaxis_title="Farm power output (MW)")
+        ui.style_figure(fig_scatter, height=380, legend=False, hovermode="closest")
+        ui.section_title(f"Daily speed–power relationship · {scatter_loc}")
+        ui.plotly_chart(fig_scatter, key="energy_power_scatter")
+        ui.caption(
+            f"Up to 1,600 daily points sampled deterministically from {scatter_loc}; each point uses the configured height extrapolation, "
+            f"air-density correction ({'on' if use_density else 'off'}) and loss factor ({loss_factor*100:.1f}%)."
+        )
 
+    ui.section_title("Turbine model inputs")
+    spec_df = turbine_spec_table()
+    st.dataframe(spec_df, width="stretch", hide_index=True, key="energy_turbine_specs")
+    ui.caption("Specific power = rated power / swept area. Turbine geometries are illustrative screening assumptions, not manufacturer guarantees.")
 
-# Footer
-st.markdown("---")
-st.markdown(
-    f"""
-    <div style='text-align: center; padding: 2rem; 
-                background: linear-gradient(45deg, #222, #444); 
-                border-radius: 15px; 
-                margin-top: 2rem; 
-                color: #eee; 
-                font-family: Arial, sans-serif;'>
-        <h4 style='color: #f9a825;'>Wind Energy Production Dashboard</h4>
-        <p><strong>Data Updated:</strong> {str(df['date'].max())[0:10]} | 
-        <strong>Analysis Period:</strong> {df['date'].min().strftime('%Y')} - {df['date'].max().strftime('%Y')} | 
-        <p><em>Powered by NASA POWER Data • Built with Streamlit & Plotly</em></p>
-    </div>
-    """,
+with tab_method:
+    ui.section_title("Methodology and assumptions")
+    st.markdown(
+        f"""
+        **Measurement height → hub height.** Observed daily wind speed at {selected_height} is extrapolated to
+        {spec['hub_height_m']:.0f} m with the empirical power-law wind profile
+        `v_hub = v_meas × (z_hub / z_meas)^α`, using **α = {alpha:.2f}** ({terrain}). The Hellmann exponent is
+        an empirical approximation; real sites vary with stability, roughness and terrain.
 
-    unsafe_allow_html=True
-)
+        **Air-density correction.** When enabled, the wind speed used on the power curve is adjusted to standard
+        density: `v_eff = v_hub × (ρ / 1.225)^(1/3)`, where `ρ` is the dataset's daily `air_density` (kg/m³).
+        This follows the common density-normalisation approach used for power-curve comparison; this dashboard
+        remains a screening approximation rather than an IEC power-performance test.
+
+        **Simplified power curve.** For `{turbine_name}` ({spec['rated_power_kw']/1000:.1f} MW,
+        hub height {spec['hub_height_m']:.0f} m):
+        - `P = 0` when `v_eff < {spec['cut_in_ms']:g} m/s` (below cut-in) or `v_eff ≥ {spec['cut_out_ms']:g} m/s` (cut-out);
+        - between cut-in and {spec['rated_speed_ms']:g} m/s: `P = P_rated × (v_eff³ − v_in³) / (v_rated³ − v_in³)`;
+        - between {spec['rated_speed_ms']:g} and {spec['cut_out_ms']:g} m/s: `P = P_rated`.
+        This cubic ramp is a transparent simplified curve, **not** a manufacturer power curve.
+
+        **Farm output and energy.** Farm power = single-turbine power × turbine count × combined loss factor,
+        where the combined loss factor is availability × (1 − wake loss) × (1 − other losses). Daily mean power × 24 h gives daily energy;
+        annualised energy = mean daily power × 8760 h. Capacity factor = mean power / installed capacity;
+        full-load hours = annualised energy / installed capacity.
+
+        **Current settings.** {n_turbines} × {turbine_name}; {selected_height} → {spec['hub_height_m']:.0f} m;
+        alpha = {alpha:.2f}; density correction {'on' if use_density else 'off'}; availability
+        {availability_pct:.1f}%, wake {wake_loss_pct:.1f}%, other losses {other_loss_pct:.1f}%
+        (combined loss factor {loss_factor*100:.1f}%); period: {period_label}.
+
+        **Scope and limitations.** NASA POWER values are daily means at reanalysis/point locations, not
+        measurements at a proposed turbine site. This is a transparent screening estimate. It excludes
+        terrain speed-up, complex-flow effects, turbulence, icing, curtailment, grid availability, detailed
+        wake modelling, electrical losses beyond the optional input, and manufacturer-specific curves.
+        """
+    )
+
+    ui.section_title("Export results")
+    dl_cols = st.columns(3)
+    with dl_cols[0]:
+        summary_bytes, summary_mime, summary_ext = export_dataframe(summary_df, "CSV")
+        st.download_button(
+            "Download location summary (CSV)",
+            data=summary_bytes,
+            file_name="wind_farm_summary.csv",
+            mime=summary_mime,
+            key="energy_download_summary",
+            width="stretch",
+        )
+    with dl_cols[1]:
+        if len(results) > 1:
+            chosen_export_loc = st.selectbox("Location for monthly export", [r["location"] for r in results], key="energy_export_loc")
+        else:
+            chosen_export_loc = results[0]["location"]
+        monthly_export = results_by_loc[chosen_export_loc]["monthly"].copy()
+        monthly_export["month_name"] = [calendar.month_name[int(m)] for m in monthly_export["month"]]
+        monthly_bytes, monthly_mime, monthly_ext = export_dataframe(monthly_export, "CSV")
+        st.download_button(
+            "Download monthly profile (CSV)",
+            data=monthly_bytes,
+            file_name=f"wind_farm_monthly_{chosen_export_loc.lower().replace(' ', '_')}.csv",
+            mime=monthly_mime,
+            key="energy_download_monthly",
+            width="stretch",
+        )
+    with dl_cols[2]:
+        st.caption("Summary includes selected turbine, loss assumptions, capacity factor, annualised energy and days analysed. Monthly CSV includes all 12 calendar months.")
+
+ui.render_footer("NASA POWER daily data · Energy Production")
