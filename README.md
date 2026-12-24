@@ -58,7 +58,7 @@ A Streamlit-based web application for interactive analysis and forecasting of wi
 
 Run the Streamlit app:  
 ```bash
-streamlit run app.py
+streamlit run Dashboard.py
 ```
 
 ### Dashboard Sections
@@ -77,16 +77,21 @@ streamlit run app.py
 ## Project Structure
 
 ```
-├── app.py                      # Entry point for forecasting dashboard
-├── analytics.py                # Streamlit script for analytics dashboard
+├── Dashboard.py                    # Streamlit entry point (forecasting dashboard)
+├── pages/
+│   ├── 01_Wind_Analytics.py        # Analytics dashboard page
+│   ├── 02_Energy_Production.py     # Energy production page
+│   └── 03_SARIMA_Forecasting.py    # SARIMA forecasting page
 ├── utils/
-│   ├── data_loader.py          # Data loading and preprocessing functions
-│   └── model_utils.py          # Forecast generation and plotting helpers
+│   └── data_loader.py              # Data loading and preprocessing helpers
+├── sarima_training_script_.py      # Model training / experiment script
+├── wind_details_extract_NASA_POWER.py  # NASA POWER wind data extraction script
 ├── data/
-│   └── selected_cities/        # CSV files for city wind data
-├── models/                     # Pre-trained SARIMA model pickles (optional)
-├── requirements.txt            # Python dependencies
-└── README.md                   # Project documentation
+│   └── selected_cities/            # CSV files for city wind data
+├── models/                         # Pre-trained SARIMA model pickles
+├── requirements.txt                # Python dependencies
+├── LICENSE                         # MIT License
+└── README.md                       # Project documentation
 ```
 
 ## Configuration
@@ -111,3 +116,6 @@ Contributions are welcome. To contribute:
 4. Push to your branch (`git push origin feature-name`)  
 5. Open a pull request describing your changes
 
+## License
+
+This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
