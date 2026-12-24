@@ -15,8 +15,6 @@ if str(ROOT) not in sys.path:
 from utils import ui
 from utils.data_loader import (
     TURBINE_STATUS_ORDER,
-    column_label,
-    column_unit,
     export_dataframe,
     get_available_heights,
     get_available_years,
@@ -54,6 +52,7 @@ with st.sidebar:
             cities,
             default=default_multi,
             max_selections=6,
+            placeholder="Select locations",
             key="analytics_multi_loc",
         )
 
@@ -75,9 +74,10 @@ with st.sidebar:
         key="analytics_period",
     )
     season_choice = st.multiselect(
-        "Season filter (empty = all)",
+        "Season filter",
         available_seasons,
         default=[],
+        placeholder="All seasons",
         key="analytics_seasons",
     )
     st.divider()
@@ -135,29 +135,29 @@ city_speed_means = (
 if len(selected_locations) == 1:
     ui.metric_cards(
         [
-            {"label": f"Mean {speed_stat.lower()} speed · {selected_height}", "value": f"{mean_speed:.2f} m/s", "help": f"Mean of `{speed_col}` over the filtered period."},
-            {"label": f"Mean power density · {selected_height}", "value": f"{mean_wpd:.1f} W/m²", "help": "Mean of ½ρv³ for the filtered records (daily means)."},
-            {"label": "Operating-range share", "value": "—" if np.isnan(op_share) else f"{op_share:.1f}%", "help": "Share of filtered days for which the dataset marks turbine operation as operating (3–25 m/s)."},
-            {"label": "Filtered daily records", "value": f"{len(filtered):,}", "help": "Number of location-date rows after sidebar filters."},
+            {"label": f"{speed_stat} speed ({selected_height})", "value": f"{mean_speed:.2f} m/s", "help": f"Mean of {speed_col} over the filtered period."},
+            {"label": f"Power density ({selected_height})", "value": f"{mean_wpd:.1f} W/m²", "help": "Mean of ½ρv³ for the filtered records (daily means)."},
+            {"label": "Operating share", "value": "—" if np.isnan(op_share) else f"{op_share:.1f}%", "help": "Share of filtered days marked Operating in the dataset (3–25 m/s)."},
+            {"label": "Filtered records", "value": f"{len(filtered):,}", "help": "Number of location-date rows after sidebar filters."},
         ]
     )
 else:
     windiest_label = city_speed_means.idxmax() if not city_speed_means.empty else "—"
     ui.metric_cards(
         [
-            {"label": "Locations compared", "value": str(len(selected_locations)), "help": "Locations selected in the sidebar."},
-            {"label": f"Mean {speed_stat.lower()} speed · {selected_height}", "value": f"{mean_speed:.2f} m/s", "help": "Mean across all filtered records for the selected locations."},
-            {"label": "Windiest selected location", "value": str(windiest_label), "help": "Highest mean wind speed among the selected locations for the applied filters."},
-            {"label": "Operating-range share", "value": "—" if np.isnan(op_share) else f"{op_share:.1f}%", "help": "Share of filtered days marked Operating (3–25 m/s)."},
+            {"label": "Locations", "value": str(len(selected_locations)), "help": "Locations selected in the sidebar."},
+            {"label": f"{speed_stat} speed ({selected_height})", "value": f"{mean_speed:.2f} m/s", "help": "Mean across all filtered records for the selected locations."},
+            {"label": "Windiest selected", "value": str(windiest_label), "help": "Highest mean wind speed among the selected locations for the applied filters."},
+            {"label": "Operating share", "value": "—" if np.isnan(op_share) else f"{op_share:.1f}%", "help": "Share of filtered days marked Operating (3–25 m/s)."},
         ]
     )
 ui.caption(
-    f"{len(filtered):,} filtered daily records · columns: `{speed_col}` and `{wpd_col if wpd_col in df.columns else '½ρv³ computed'}` · "
-    f"operating status from `{op_col}`."
+    f"{len(filtered):,} filtered daily records · speed column: {speed_col} · "
+    f"power density: {wpd_col if wpd_col in df.columns else 'computed as ½ρv³'} · operating status: {op_col}."
 )
 
 tab_ts, tab_dist, tab_rose, tab_data = st.tabs(
-    ["Time series", "Distributions & seasonality", "Wind rose & operation", "Statistics & data"]
+    ["Time series", "Distributions", "Wind rose & ops", "Data & export"]
 )
 
 # ---------------------------------------------------------------- Time series
@@ -177,7 +177,7 @@ with tab_ts:
                 x=ts["date"],
                 y=ts[speed_col],
                 mode="lines",
-                name=f"Daily {speed_stat.lower()} ({selected_height})",
+                name=f"Daily {speed_stat.lower()}",
                 line=dict(color=ui.PALETTE["sky"], width=1.1),
                 opacity=0.55,
                 hovertemplate="%{x|%d %b %Y}: %{y:.2f} m/s<extra></extra>",
@@ -197,7 +197,8 @@ with tab_ts:
             xaxis_title="Date",
             yaxis_title=f"{speed_stat} wind speed at {selected_height} (m/s)",
         )
-        ui.style_figure(fig, height=440, legend=True, hovermode="x unified")
+        ui.style_figure(fig, height=430, legend=True, hovermode="x unified")
+        fig.update_xaxes(tickformat="%b %Y")
         ui.plotly_chart(fig, key="analytics_ts_single")
         ui.caption(
             f"{selected_locations[0]} · {len(ts):,} daily observations. The 30-day rolling mean highlights the broader pattern; "
@@ -236,7 +237,10 @@ with tab_ts:
                 )
             )
         fig.update_layout(xaxis_title=period_axis, yaxis_title=f"Mean {speed_stat.lower()} wind speed at {selected_height} (m/s)")
-        ui.style_figure(fig, height=440, legend=True, hovermode="x unified")
+        ui.style_figure(fig, height=430, legend=True, hovermode="x unified")
+        if len(selected_locations) > 3:
+            fig.update_layout(margin=dict(t=72))
+        fig.update_xaxes(tickformat="%b %Y")
         ui.plotly_chart(fig, key="analytics_ts_multi")
         ui.caption(
             f"{len(selected_locations)} locations · {len(agg):,} aggregated points shown. "
@@ -261,8 +265,14 @@ with tab_dist:
                 )
             )
             if not data.empty:
-                fig_hist.add_vline(x=float(data.mean()), line=dict(color=ui.PALETTE["amber"], width=2, dash="dash"), annotation_text=f"Mean {data.mean():.2f}", annotation_position="top")
-                fig_hist.add_vline(x=float(data.median()), line=dict(color=ui.PALETTE["sky"], width=1.5, dash="dot"), annotation_text=f"Median {data.median():.2f}", annotation_position="bottom")
+                fig_hist.add_vline(x=float(data.mean()), line=dict(color=ui.PALETTE["amber"], width=2, dash="dash"))
+                fig_hist.add_vline(x=float(data.median()), line=dict(color=ui.PALETTE["sky"], width=1.5, dash="dot"))
+                fig_hist.add_annotation(
+                    xref="paper", yref="paper", x=0.98, y=0.98, xanchor="right", yanchor="top", showarrow=False,
+                    text=f"Mean {data.mean():.2f} m/s · Median {data.median():.2f} m/s",
+                    font=dict(size=11, color="#e2e8f0"),
+                    bgcolor="rgba(15,23,42,0.72)", bordercolor=ui.PALETTE["border"], borderpad=4,
+                )
         else:
             for i, loc in enumerate(selected_locations):
                 data = filtered.loc[filtered["location"] == loc, speed_col].dropna()
@@ -280,7 +290,9 @@ with tab_dist:
                 )
             fig_hist.update_layout(barmode="overlay")
         fig_hist.update_layout(xaxis_title=f"Wind speed at {selected_height} (m/s)", yaxis_title="Daily records")
-        ui.style_figure(fig_hist, height=380, legend=len(selected_locations) > 1, hovermode="closest")
+        ui.style_figure(fig_hist, height=370, legend=len(selected_locations) > 1, hovermode="closest")
+        if len(selected_locations) > 3:
+            fig_hist.update_layout(margin=dict(t=72))
         ui.plotly_chart(fig_hist, key="analytics_hist")
         ui.caption("Histogram of daily values for the filtered records. Overlaid bands in single-location mode mark mean and median.")
 
@@ -320,7 +332,7 @@ with tab_dist:
                 )
             fig_box.update_xaxes(title_text="Location")
         fig_box.update_layout(yaxis_title=f"Wind speed at {selected_height} (m/s)")
-        ui.style_figure(fig_box, height=380, legend=False, hovermode="closest")
+        ui.style_figure(fig_box, height=370, legend=False, hovermode="closest")
         ui.plotly_chart(fig_box, key="analytics_box")
         ui.caption("Box plots show median, interquartile range and whiskers; the dashed marker inside each box is the mean." if len(selected_locations) == 1 else "Distribution comparison across selected locations (same y-axis).")
 
@@ -348,7 +360,9 @@ with tab_dist:
                 )
             )
         fig_season.update_layout(barmode="group", xaxis_title="Season", yaxis_title=f"Mean {speed_stat.lower()} speed at {selected_height} (m/s)")
-        ui.style_figure(fig_season, height=380, legend=len(selected_locations) > 1, hovermode="closest")
+        ui.style_figure(fig_season, height=370, legend=len(selected_locations) > 1, hovermode="closest")
+        if len(selected_locations) > 3:
+            fig_season.update_layout(margin=dict(t=72))
         ui.plotly_chart(fig_season, key="analytics_seasonal_speed")
         ui.caption("Mean wind speed by meteorological season (Winter = Dec–Feb; Spring = Mar–May; Summer = Jun–Aug; Autumn = Sep–Nov).")
 
@@ -366,7 +380,9 @@ with tab_dist:
                 )
             )
         fig_season_wpd.update_layout(barmode="group", xaxis_title="Season", yaxis_title=f"Mean power density at {selected_height} (W/m²)")
-        ui.style_figure(fig_season_wpd, height=380, legend=len(selected_locations) > 1, hovermode="closest")
+        ui.style_figure(fig_season_wpd, height=370, legend=len(selected_locations) > 1, hovermode="closest")
+        if len(selected_locations) > 3:
+            fig_season_wpd.update_layout(margin=dict(t=72))
         ui.plotly_chart(fig_season_wpd, key="analytics_seasonal_wpd")
         ui.caption("Power density = ½ρv³ using daily average wind speed at the selected height; it amplifies differences at higher wind speeds.")
 
@@ -420,15 +436,34 @@ with tab_rose:
                 )
                 fig_rose.update_layout(
                     polar=dict(
-                        angularaxis=dict(direction="clockwise", rotation=90, gridcolor=ui.PALETTE["grid"], linecolor=ui.PALETTE["axis"]),
-                        radialaxis=dict(ticksuffix="%", angle=45, gridcolor=ui.PALETTE["grid"], linecolor=ui.PALETTE["axis"], tickfont=dict(size=10)),
+                        angularaxis=dict(
+                            direction="clockwise", rotation=90, gridcolor=ui.PALETTE["grid"],
+                            linecolor=ui.PALETTE["axis"], tickfont=dict(size=10),
+                        ),
+                        radialaxis=dict(
+                            ticksuffix="%", angle=45, gridcolor=ui.PALETTE["grid"],
+                            linecolor=ui.PALETTE["axis"], tickfont=dict(size=9),
+                        ),
                         bgcolor="rgba(0,0,0,0)",
                     ),
                     showlegend=False,
-                    margin=dict(l=20, r=20, t=30, b=20),
                 )
                 ui.style_figure(fig_rose, height=430, legend=False, hovermode="closest")
-                fig_rose.update_layout(showlegend=False, margin=dict(l=20, r=20, t=30, b=20))
+                fig_rose.update_layout(
+                    showlegend=False,
+                    margin=dict(l=54, r=66, t=24, b=24),
+                    polar=dict(
+                        angularaxis=dict(
+                            direction="clockwise", rotation=90, gridcolor=ui.PALETTE["grid"],
+                            linecolor=ui.PALETTE["axis"], tickfont=dict(size=10),
+                        ),
+                        radialaxis=dict(
+                            ticksuffix="%", angle=45, gridcolor=ui.PALETTE["grid"],
+                            linecolor=ui.PALETTE["axis"], tickfont=dict(size=9),
+                        ),
+                        bgcolor="rgba(0,0,0,0)",
+                    ),
+                )
                 ui.plotly_chart(fig_rose, key="analytics_wind_rose")
                 ui.caption(
                     f"{rose_location} · {len(rose_speed):,} records at {selected_height}. Bars show the percentage of records "
@@ -445,12 +480,17 @@ with tab_rose:
             colors = {"Operating": ui.PALETTE["teal"], "Below cut-in": ui.PALETTE["amber"], "Above cut-out": ui.PALETTE["rose"]}
             fig_ops = go.Figure()
             for status in status_order:
+                values = op_counts[status].to_numpy()
                 fig_ops.add_trace(
                     go.Bar(
                         x=op_counts.index.tolist(),
-                        y=op_counts[status].to_numpy(),
+                        y=values,
                         name=status,
                         marker_color=colors.get(status, ui.PALETTE["slate"]),
+                        text=[f"{v:.0f}%" if v >= 8 else "" for v in values],
+                        textposition="inside",
+                        insidetextanchor="middle",
+                        textfont=dict(color="#0b1120", size=11),
                         hovertemplate=f"%{{x}}<br>{status}: %{{y:.1f}}%<extra></extra>",
                     )
                 )
@@ -464,7 +504,7 @@ with tab_rose:
             ui.plotly_chart(fig_ops, key="analytics_turbine_status")
             ui.caption(
                 "Derived from the dataset's operating-status column: Operating = 3–25 m/s; Below cut-in < 3 m/s; Above cut-out > 25 m/s. "
-                f"Source column: `{op_col}`."
+                f"Source column: {op_col}."
             )
 
 # ------------------------------------------------------ Statistics & data
@@ -480,29 +520,55 @@ with tab_data:
             {
                 "Location": loc,
                 "Records": int(len(sub)),
-                "Start": sub["date"].min().strftime("%Y-%m-%d"),
-                "End": sub["date"].max().strftime("%Y-%m-%d"),
-                f"Mean {speed_stat.lower()} ({selected_height}, m/s)": round(float(vals.mean()), 2),
+                "Period": f"{sub['date'].min():%Y-%m-%d} → {sub['date'].max():%Y-%m-%d}",
+                "Mean (m/s)": round(float(vals.mean()), 2),
                 "Median (m/s)": round(float(vals.median()), 2),
                 "Std dev (m/s)": round(float(vals.std()), 2) if len(vals) > 1 else 0.0,
                 "Min (m/s)": round(float(vals.min()), 2),
                 "Max (m/s)": round(float(vals.max()), 2),
                 "P95 (m/s)": round(float(vals.quantile(0.95)), 2),
-                f"Mean power density ({selected_height}, W/m²)": round(float(sub["_wpd"].mean()), 1),
+                "Mean WPD (W/m²)": round(float(sub["_wpd"].mean()), 1),
                 "Operating days (%)": round(float((sub[op_col] == "Operating").mean() * 100), 1) if op_col in sub.columns else None,
             }
         )
     if rows:
         summary_df = pd.DataFrame(rows)
-        st.dataframe(summary_df, width="stretch", hide_index=True, key="analytics_stats_table")
+        stats_config = {
+            "Location": st.column_config.TextColumn("Location", width="medium"),
+            "Records": st.column_config.NumberColumn("Records", width="small", format="%d"),
+            "Period": st.column_config.TextColumn("Period", width="medium"),
+            **{c: st.column_config.NumberColumn(c, width="small") for c in summary_df.columns if c not in ("Location", "Records", "Period")},
+        }
+        st.dataframe(
+            summary_df,
+            width="stretch",
+            hide_index=True,
+            column_config=stats_config,
+            key="analytics_stats_table",
+        )
         ui.caption(
-            f"Statistics are computed on the filtered records for `{speed_col}` and the power-density series; "
-            f"{len(filtered):,} total rows across {len(selected_locations)} location(s)."
+            f"Statistics are computed on the filtered records for {speed_col} and the power-density series; "
+            f"{len(filtered):,} total rows across {len(selected_locations)} "
+            f"{'location' if len(selected_locations) == 1 else 'locations'}."
         )
     else:
         st.info("No summary statistics are available for the current selection.")
 
     ui.section_title("Filtered data preview and export")
+    class_col = f"wind_resource_class_{selected_height}"
+    if class_col not in filtered.columns:
+        class_col = "wind_resource_class_50m" if "wind_resource_class_50m" in filtered.columns else "wind_resource_class_10m"
+    compact_cols = [
+        "date", "location", "season", "year", base_speed_col,
+        speed_col,
+        f"wind_direction_{selected_height}",
+        wpd_col,
+        class_col,
+        op_col,
+        "temperature_2m", "air_density",
+    ]
+    compact_cols = list(dict.fromkeys(c for c in compact_cols if c in filtered.columns))
+    show_all_cols = st.checkbox("Show all dataset columns", value=False, key="analytics_show_all_cols")
     preview_cols = [
         "date", "location", "season", "year",
         "wind_speed_2m", "wind_speed_10m", "wind_speed_50m",
@@ -513,38 +579,87 @@ with tab_data:
         "temperature_2m", "surface_pressure", "relative_humidity_2m", "precipitation", "air_density",
         "latitude", "longitude",
     ]
-    preview_cols = [c for c in preview_cols if c in filtered.columns]
+    preview_cols = [c for c in preview_cols if c in filtered.columns] if show_all_cols else compact_cols
     preview_rows = st.selectbox("Rows to preview", [50, 100, 250, 500], index=1, key="analytics_preview_rows")
-    preview_df = filtered.sort_values(["date", "location"])[preview_cols].head(int(preview_rows))
-    st.dataframe(preview_df, width="stretch", hide_index=True, key="analytics_data_table")
+    preview_df = filtered.sort_values(["date", "location"])[preview_cols].head(int(preview_rows)).copy()
+    preview_df["date"] = pd.to_datetime(preview_df["date"]).dt.strftime("%Y-%m-%d")
+    if not show_all_cols:
+        label_map = {
+            "date": "Date",
+            "location": "Location",
+            "season": "Season",
+            "year": "Year",
+            base_speed_col: f"Speed {selected_height}",
+            speed_col: f"{speed_stat} {selected_height}",
+            f"wind_direction_{selected_height}": f"Dir {selected_height}",
+            wpd_col: f"WPD {selected_height}",
+            class_col: "Class",
+            op_col: "Op status",
+            "temperature_2m": "Temp °C",
+            "air_density": "Air ρ",
+        }
+        preview_df = preview_df.rename(columns=label_map)
+    numeric_formats = {
+        f"Speed {selected_height}": "%.2f",
+        f"{speed_stat} {selected_height}": "%.2f",
+        f"Dir {selected_height}": "%.1f",
+        f"WPD {selected_height}": "%.1f",
+        "Temp °C": "%.1f",
+        "Air ρ": "%.3f",
+    }
+    preview_config = {}
+    for c in preview_df.columns:
+        if pd.api.types.is_numeric_dtype(preview_df[c]):
+            fmt = numeric_formats.get(c)
+            preview_config[c] = (
+                st.column_config.NumberColumn(c, width="small", format=fmt)
+                if fmt
+                else st.column_config.NumberColumn(c, width="small")
+            )
+        else:
+            preview_config[c] = st.column_config.TextColumn(
+                c,
+                width="small" if c in ("Season", "Year", "Class", "Op status", "Date") else "medium",
+            )
+    st.dataframe(
+        preview_df,
+        width="stretch",
+        hide_index=True,
+        height=380,
+        column_config=preview_config,
+        key="analytics_data_table",
+    )
     ui.caption(
-        f"Showing the first {len(preview_df):,} of {len(filtered):,} filtered rows. "
-        "The download below exports all filtered rows and columns, including derived date parts."
+        f"Showing the first {len(preview_df):,} of {len(filtered):,} filtered rows (scroll inside the table). "
+        "Units: wind speed m/s, direction degrees, WPD W/m², temperature °C, air density kg/m³. "
+        "The download below always exports all filtered rows and all columns."
     )
 
-    export_cols = st.columns([1.1, 1.0, 1.0])
-    with export_cols[0]:
-        export_format = st.radio(
-            "Export format", ["CSV", "Excel", "JSON"], horizontal=True, key="analytics_export_format"
-        )
-    with export_cols[1]:
-        export_name = st.text_input("File name (without extension)", value="wind_data_filtered", key="analytics_export_name")
     export_df = filtered.drop(columns=["_wpd"], errors="ignore")
-    safe_name = "".join(ch for ch in export_name.strip() if ch.isalnum() or ch in ("_", "-", " ")).strip() or "wind_data_filtered"
-    try:
-        payload, mime, ext = export_dataframe(export_df, export_format)
-    except Exception as exc:
-        st.error(f"Could not prepare the {export_format} export: {exc}")
-    else:
-        with export_cols[2]:
-            st.download_button(
-                label=f"Download {len(export_df):,} rows ({export_format})",
-                data=payload,
-                file_name=f"{safe_name}.{ext}",
-                mime=mime,
-                key="analytics_download",
-                type="primary",
-                width="stretch",
+    with st.container(border=True):
+        export_cols = st.columns([1.1, 1.0, 1.0], vertical_alignment="bottom")
+        with export_cols[0]:
+            export_format = st.radio(
+                "Export format", ["CSV", "Excel", "JSON"], horizontal=True, key="analytics_export_format"
             )
+        with export_cols[1]:
+            export_name = st.text_input("File name (without extension)", value="wind_data_filtered", key="analytics_export_name")
+        safe_name = "".join(ch for ch in export_name.strip() if ch.isalnum() or ch in ("_", "-", " ")).strip() or "wind_data_filtered"
+        try:
+            payload, mime, ext = export_dataframe(export_df, export_format)
+        except Exception as exc:
+            st.error(f"Could not prepare the {export_format} export: {exc}")
+        else:
+            with export_cols[2]:
+                st.download_button(
+                    label=f"Download {len(export_df):,} rows ({export_format})",
+                    data=payload,
+                    file_name=f"{safe_name}.{ext}",
+                    mime=mime,
+                    key="analytics_download",
+                    type="primary",
+                    width="stretch",
+                )
+        ui.caption("Exports include every filtered row and all columns. Excel/JSON preparation happens for the selected format only.")
 
 ui.render_footer("NASA POWER daily data · Wind Analytics")

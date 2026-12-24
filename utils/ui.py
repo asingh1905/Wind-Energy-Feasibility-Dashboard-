@@ -55,7 +55,7 @@ def configure_page(title: str, page_icon: str = "🌬️", subtitle: str | None 
         page_title=f"{title} | Wind Energy Feasibility",
         page_icon=page_icon,
         layout="wide",
-        initial_sidebar_state="expanded",
+        initial_sidebar_state="auto",
         menu_items={
             "Get Help": f"{REPO_URL}#readme",
             "Report a bug": ISSUES_URL,
@@ -226,8 +226,17 @@ def inject_css() -> None:
             background: rgba(15, 23, 42, 0.35);
         }
         @media (max-width: 720px) {
-            .wind-hero { padding: 1.15rem 1.2rem; }
-            .wind-hero p { font-size: 0.9rem; }
+            .block-container { padding: 3.75rem 0.85rem 2rem; max-width: 100%; }
+            .wind-hero { padding: 1.1rem 1.1rem; border-radius: 14px; }
+            .wind-hero h1 { font-size: 1.55rem; }
+            .wind-hero p { font-size: 0.88rem; }
+            .wind-section-title { font-size: 1.02rem; margin-top: 0.85rem; }
+            [data-testid="stMetric"] { padding: 0.65rem 0.8rem; }
+            [data-testid="stMetricValue"] { font-size: 1.35rem; }
+            [data-testid="stMetricLabel"] { font-size: 0.7rem !important; white-space: normal; overflow: visible; }
+            .wind-footer { padding: 0.9rem; font-size: 0.74rem; }
+            .stTabs [data-baseweb="tab-list"] { overflow-x: auto; gap: 0.25rem; }
+            .stTabs [data-baseweb="tab"] { padding: 0.4rem 0.65rem; font-size: 0.82rem; white-space: nowrap; }
         }
         </style>
         """,
@@ -249,7 +258,7 @@ def hero(title: str, subtitle: str, eyebrow: str = "NASA POWER · Daily wind res
 
 
 def section_title(title: str) -> None:
-    st.markdown(f'<div class="wind-section-title">{html.escape(title)}</div>', unsafe_allow_html=True)
+    st.markdown(f'<h3 class="wind-section-title">{html.escape(title)}</h3>', unsafe_allow_html=True)
 
 
 def caption(text: str) -> None:
@@ -335,24 +344,33 @@ def style_figure(
             x=0,
             bgcolor="rgba(0,0,0,0)",
             font=dict(size=11.5),
+            traceorder="normal",
         )
         if legend
         else dict(),
-        margin=dict(l=18, r=18, t=44, b=18),
+        margin=dict(l=18, r=18, t=52 if legend else 28, b=18),
     )
-    fig.update_xaxes(gridcolor=PALETTE["grid"], linecolor=PALETTE["axis"], zeroline=False)
-    fig.update_yaxes(gridcolor=PALETTE["grid"], linecolor=PALETTE["axis"], zeroline=False)
+    fig.update_xaxes(
+        gridcolor=PALETTE["grid"], linecolor=PALETTE["axis"], zeroline=False,
+        automargin=True, title_standoff=10,
+    )
+    fig.update_yaxes(
+        gridcolor=PALETTE["grid"], linecolor=PALETTE["axis"], zeroline=False,
+        automargin=True, title_standoff=8,
+    )
     return fig
 
 
 def plotly_chart(fig: go.Figure, key: str) -> None:
     """Render a styled Plotly figure with a unique key and clean modebar."""
+    height = int(fig.layout.height) if fig.layout.height else 420
     st.plotly_chart(
         fig,
         width="stretch",
+        height=height,
         theme=None,
         key=key,
-        config={"displaylogo": False, "responsive": True},
+        config={"displaylogo": False, "responsive": True, "displayModeBar": False, "scrollZoom": False},
     )
 
 

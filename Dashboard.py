@@ -159,7 +159,7 @@ fig_rank.update_layout(
 )
 ui.style_figure(fig_rank, height=max(340, top_n * 32 + 120), legend=False, hovermode="closest")
 fig_rank.update_yaxes(automargin=True)
-fig_rank.update_layout(margin=dict(l=10, r=24, t=20, b=30))
+fig_rank.update_layout(margin=dict(l=10, r=24, t=20, b=44))
 ui.section_title(f"Windiest locations · average speed at {selected_height}")
 ui.plotly_chart(fig_rank, key="home_ranking")
 ui.caption(
@@ -176,17 +176,22 @@ with left_col:
         st.info("No resource class values are available for this dataset.")
     else:
         colors = [ui.RESOURCE_COLORS.get(label, ui.PALETTE["slate"]) for label in non_zero.index]
+        total_records = float(non_zero.sum())
+        legend_labels = [
+            f"{label} — {count / total_records * 100:.1f}%"
+            for label, count in non_zero.items()
+        ]
         fig_pie = go.Figure(
             go.Pie(
-                labels=non_zero.index.tolist(),
+                labels=legend_labels,
                 values=non_zero.values.tolist(),
                 hole=0.62,
                 sort=False,
                 direction="clockwise",
                 marker=dict(colors=colors, line=dict(color="#0b1120", width=2)),
-                textinfo="percent",
+                textinfo="none",
                 textfont=dict(color="#f8fafc", size=12),
-                hovertemplate="%{label}<br>%{value:,} daily records (%{percent})<extra></extra>",
+                hovertemplate="%{label}<br>%{value:,} daily records<extra></extra>",
             )
         )
         fig_pie.update_layout(
@@ -200,16 +205,19 @@ with left_col:
                 )
             ]
         )
-        ui.style_figure(fig_pie, height=360, legend=True, hovermode="closest")
+        ui.style_figure(fig_pie, height=400, legend=True, hovermode="closest")
         fig_pie.update_layout(
-            legend=dict(orientation="v", x=1.02, y=0.5, bgcolor="rgba(0,0,0,0)"),
-            margin=dict(l=10, r=20, t=20, b=10),
+            legend=dict(
+                orientation="h", y=-0.18, x=0.5, xanchor="center",
+                bgcolor="rgba(0,0,0,0)", traceorder="normal",
+            ),
+            margin=dict(l=10, r=10, t=20, b=68),
         )
         ui.plotly_chart(fig_pie, key="home_resource_mix")
         source_note = (
-            f"Resource classes are taken from `{class_col}`."
+            f"Resource classes are taken from {class_col}."
             if class_col == f"wind_resource_class_{selected_height}"
-            else f"Resource classes are defined for 10 m and 50 m only; showing `{class_col}` for the {selected_height} selection."
+            else f"Resource classes are defined for 10 m and 50 m only; showing {class_col} for the {selected_height} selection."
         )
         ui.caption(source_note + " Thresholds are listed in the methodology section below.")
 
@@ -228,7 +236,7 @@ with right_col:
         go.Bar(
             x=monthly["month_label"],
             y=monthly["avg_wpd"],
-            name="Mean power density (W/m²)",
+            name="Power density (W/m²)",
             marker=dict(color="rgba(245, 158, 11, 0.72)", line=dict(width=0)),
             hovertemplate="%{x}: %{y:.1f} W/m²<extra></extra>",
         ),
@@ -238,7 +246,7 @@ with right_col:
         go.Scatter(
             x=monthly["month_label"],
             y=monthly["avg_speed"],
-            name=f"Mean wind speed at {selected_height} (m/s)",
+            name="Wind speed (m/s)",
             mode="lines+markers",
             line=dict(color=ui.PALETTE["teal"], width=2.6),
             marker=dict(size=6),
@@ -249,9 +257,16 @@ with right_col:
     fig_month.update_yaxes(title_text=f"Wind speed at {selected_height} (m/s)", secondary_y=False)
     fig_month.update_yaxes(title_text="Power density (W/m²)", secondary_y=True, showgrid=False)
     fig_month.update_xaxes(title_text="Month")
-    ui.style_figure(fig_month, height=360, legend=True, hovermode="x unified")
-    fig_month.update_yaxes(title_text=f"Wind speed at {selected_height} (m/s)", secondary_y=False)
-    fig_month.update_yaxes(title_text="Power density (W/m²)", secondary_y=True, showgrid=False)
+    ui.style_figure(fig_month, height=390, legend=True, hovermode="x unified")
+    fig_month.update_yaxes(title_text=f"Wind speed at {selected_height} (m/s)", secondary_y=False, nticks=5, title_standoff=8)
+    fig_month.update_yaxes(title_text="Power density (W/m²)", secondary_y=True, showgrid=False, nticks=5, tickformat=".0f", title_standoff=8)
+    fig_month.update_xaxes(
+        title_text="Month", title_standoff=10,
+        tickmode="array",
+        tickvals=monthly["month_label"].tolist()[::2],
+        ticktext=monthly["month_label"].tolist()[::2],
+        tickangle=0,
+    )
     ui.plotly_chart(fig_month, key="home_monthly_pattern")
     ui.caption("Monthly averages across all loaded years. These describe the historical record, not a forecast.")
 
@@ -265,14 +280,19 @@ if season_order:
         )
         .reindex(index=heatmap_cities, columns=season_order)
     )
+    heat_values = pivot.to_numpy(dtype=float)
+    heat_text = [
+        [f"{value:.2f}" if np.isfinite(value) else "—" for value in row]
+        for row in heat_values
+    ]
     fig_heat = go.Figure(
         go.Heatmap(
-            z=pivot.to_numpy(),
+            z=heat_values,
             x=pivot.columns.tolist(),
             y=pivot.index.tolist(),
-            colorscale=[[0.0, "#0b1120"], [0.45, "#115e59"], [1.0, "#2dd4bf"]],
-            colorbar=dict(title=dict(text=f"m/s at {selected_height}", font=dict(size=11)), thickness=12),
-            text=np.round(pivot.to_numpy(), 2),
+            colorscale=[[0.0, "#0b1120"], [0.5, "#115e59"], [1.0, "#0f766e"]],
+            colorbar=dict(title=dict(text=f"m/s at {selected_height}", font=dict(size=11)), thickness=12, tickformat=".1f"),
+            text=heat_text,
             texttemplate="%{text}",
             textfont=dict(size=11, color="#f8fafc"),
             hovertemplate="%{y}<br>%{x}: %{z:.2f} m/s<extra></extra>",
@@ -281,8 +301,10 @@ if season_order:
         )
     )
     fig_heat.update_xaxes(title_text="Season")
-    fig_heat.update_yaxes(autorange="reversed")
+    fig_heat.update_yaxes(autorange="reversed", automargin=True)
     ui.style_figure(fig_heat, height=max(340, 30 * len(heatmap_cities) + 130), legend=False, hovermode="closest")
+    fig_heat.update_yaxes(autorange="reversed", automargin=True)
+    fig_heat.update_layout(margin=dict(l=10, r=20, t=20, b=30))
     ui.section_title(f"Seasonal wind-speed profile · top {len(heatmap_cities)} locations by mean power density")
     ui.plotly_chart(fig_heat, key="home_seasonal_heatmap")
     ui.caption(
@@ -293,19 +315,19 @@ if season_order:
 ui.section_title("Continue exploring")
 nav_cols = st.columns(3, gap="medium")
 with nav_cols[0]:
-    with st.container(border=True):
+    with st.container(border=True, height=235):
         st.markdown("**Wind analytics**")
-        st.caption("Filter by location, year, date range, season and height. Explore time series, distributions, wind roses, turbine operating status and export filtered data.")
+        st.caption("Filter by location, year, season and height. Explore distributions, wind roses, operating status and exports.")
         st.page_link("pages/01_Wind_Analytics.py", label="Open wind analytics →", width="stretch")
 with nav_cols[1]:
-    with st.container(border=True):
+    with st.container(border=True, height=235):
         st.markdown("**Energy production**")
-        st.caption("Estimate annual energy, capacity factor and monthly output with an explicit turbine model, hub-height extrapolation and optional losses.")
+        st.caption("Estimate annual energy, capacity factor and monthly output with an explicit turbine model and optional losses.")
         st.page_link("pages/02_Energy_Production.py", label="Open energy production →", width="stretch")
 with nav_cols[2]:
-    with st.container(border=True):
+    with st.container(border=True, height=235):
         st.markdown("**SARIMA forecasting**")
-        st.caption("Fit a seasonal statistical model to a location's monthly wind series and inspect forecasts with 95% confidence intervals and holdout error metrics.")
+        st.caption("Fit a seasonal ARIMA model to monthly wind data with 95% confidence intervals and holdout error metrics.")
         st.page_link("pages/03_SARIMA_Forecasting.py", label="Open SARIMA forecasting →", width="stretch")
 
 with st.expander("Data, definitions and limitations", expanded=False):

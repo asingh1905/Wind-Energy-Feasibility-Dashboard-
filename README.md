@@ -6,7 +6,9 @@ An interactive Streamlit dashboard for exploring wind resources at Indian locati
 [![Streamlit](https://img.shields.io/badge/Streamlit-app-FF4B4B?logo=streamlit&logoColor=white)](https://streamlit.io/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**Live app:** https://brownsmp.duckdns.org/wind-dashboard/
+**Live app:** https://windenergy.streamlit.app/
+
+> Deployed on Streamlit Community Cloud from this repository. If the app is configured as private on Streamlit Cloud, sign in with the account that owns it; for a public portfolio link, set app visibility to public in the Streamlit Cloud dashboard.
 
 ![Overview](docs/screenshots/overview.png)
 
@@ -43,7 +45,8 @@ This version corrects several issues in the earlier dashboard implementation:
 - Fixed global `df` reuse and stale per-page loading; all pages now share one validated, cached loader and filter their own copies.
 - Fixed the daily-vs-hourly mismatch in the energy page and added explicit units, date ranges, days analysed and assumptions.
 - Added `openpyxl` for Excel export, updated dependency bounds for current Python/pandas/Streamlit, and fixed the Streamlit entry point to `Dashboard.py`.
-- Improved UI/UX with a consistent dark theme, shared styling, accessible metric cards, clear caveats, working downloads and tested calculations.
+- Improved UI/UX with a consistent dark theme, shared styling, accessible metric cards, clear caveats, working downloads and tested calculations. See [docs/UI_UX_AUDIT.md](docs/UI_UX_AUDIT.md) for the full desktop/mobile browser QA checklist of layout, chart, table, copy and performance fixes.
+- Reduced loader memory from ~515 MB process RSS to ~310 MB (dataframe ~142 MB → ~49 MB) and first-load time from ~6.9 s to ~2.2 s using `float32`, categorical dimensions and unused-column cleanup — important for Streamlit Community Cloud's memory limits.
 
 ## Run locally
 

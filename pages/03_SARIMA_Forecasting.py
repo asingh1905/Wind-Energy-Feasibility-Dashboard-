@@ -133,19 +133,28 @@ if result is None:
     if error_message:
         st.error(f"SARIMA fitting failed: {error_message}")
 
-    availability_text = (
-        f"{selected_series.index[0]:%b %Y} – {selected_series.index[-1]:%b %Y}"
+    coverage_short = (
+        f"{selected_series.index[0]:%Y}–{selected_series.index[-1]:%Y}"
         if selected_series is not None and not selected_series.empty
         else "—"
     )
+    coverage_help = (
+        f"Monthly observations available for {selected_location}: "
+        f"{selected_series.index[0]:%b %Y} – {selected_series.index[-1]:%b %Y}."
+        if selected_series is not None and not selected_series.empty
+        else "No monthly observations available for the current selection."
+    )
     ui.metric_cards(
         [
-            {"label": "Locations available", "value": f"{len(cities):,}", "help": "Locations in the loaded dataset."},
-            {"label": "Forecastable variables", "value": str(len(parameters)), "help": "Wind speed at 2, 10 and 50 m; power density at 10 and 50 m."},
-            {"label": "Monthly coverage", "value": availability_text, "help": f"Monthly observations available for {selected_location} and the selected variable."},
-            {"label": "Observations for selection", "value": f"{len(selected_series):,}" if selected_series is not None else "—", "help": f"Minimum required for fitting and 12-month holdout: {MIN_HISTORY_MONTHS} months."},
-            {"label": "Minimum history", "value": f"{MIN_HISTORY_MONTHS} months", "help": "Locations with shorter histories cannot be fitted with the required seasonal components and holdout."},
+            {"label": "Locations", "value": f"{len(cities):,}", "help": "Locations in the loaded dataset."},
+            {"label": "Variables", "value": str(len(parameters)), "help": "Wind speed at 2, 10 and 50 m; power density at 10 and 50 m."},
+            {"label": "Coverage", "value": coverage_short, "help": coverage_help},
+            {"label": "Observations", "value": f"{len(selected_series):,}" if selected_series is not None else "—", "help": f"Monthly observations for the current selection. Minimum required: {MIN_HISTORY_MONTHS} months."},
         ]
+    )
+    ui.caption(
+        f"Forecasting needs at least {MIN_HISTORY_MONTHS} monthly observations for a seasonal model with a 12-month holdout. "
+        "Models are fitted on demand and cached for the session."
     )
 
     if series_error:
@@ -175,13 +184,14 @@ if result is None:
             yaxis_title=column_label(selected_parameter),
             showlegend=False,
         )
-        ui.style_figure(fig_hist, height=380, legend=False, hovermode="x unified")
+        ui.style_figure(fig_hist, height=360, legend=False, hovermode="x unified")
+        fig_hist.update_xaxes(tickformat="%b %Y")
         ui.section_title(f"Historical monthly series · {selected_location}")
         ui.plotly_chart(fig_hist, key="sarima_history_preview")
         ui.caption(
-            f"Monthly mean of `{selected_parameter}` over the last {len(history_preview)} months shown "
+            f"Monthly mean of {selected_parameter} over the last {len(history_preview)} months shown "
             f"(of {len(selected_series)} available). This is observed history, not a forecast. "
-            "Press **Run SARIMA forecast** to fit the model and generate the future projection."
+            "Press Run SARIMA forecast to fit the model and generate the future projection."
         )
     else:
         st.info("Not enough monthly observations are available to preview a historical series for this selection.")
@@ -301,7 +311,7 @@ else:
             x=hist_tail.index,
             y=hist_tail.values,
             mode="lines",
-            name="Historical monthly mean",
+            name="Historical mean",
             line=dict(color=ui.PALETTE["teal"], width=2.4),
             hovertemplate="%{x|%b %Y}: %{y:.2f}<extra></extra>",
         )
@@ -322,10 +332,10 @@ else:
             x=res_forecast["date"],
             y=res_forecast["upper_95"],
             mode="lines",
-            line=dict(width=0),
+            line=dict(width=1.2, color="rgba(245, 158, 11, 0.7)", dash="dot"),
             fill="tonexty",
             fillcolor="rgba(245, 158, 11, 0.16)",
-            name="95% confidence interval",
+            name="95% CI",
             hoverinfo="skip",
             showlegend=True,
         )
@@ -354,7 +364,8 @@ else:
         xaxis_title="Month",
         yaxis_title=res_label,
     )
-    ui.style_figure(fig, height=500, legend=True, hovermode="x unified")
+    ui.style_figure(fig, height=480, legend=True, hovermode="x unified")
+    fig.update_xaxes(tickformat="%b %Y", nticks=9)
     ui.section_title(f"Forecast · {res_location} · {column_label(res_parameter)}")
     ui.plotly_chart(fig, key="sarima_forecast_chart")
     ui.caption(
@@ -369,7 +380,12 @@ else:
         display_table = forecast_table.copy()
         for col in ["Forecast", "Lower 95% CI", "Upper 95% CI"]:
             display_table[col] = pd.to_numeric(display_table[col], errors="coerce").round(2)
-        st.dataframe(display_table, width="stretch", hide_index=True, key="sarima_forecast_table")
+        st.dataframe(
+            display_table,
+            width="stretch",
+            hide_index=True,
+            key="sarima_forecast_table",
+        )
         export_df = res_forecast.copy()
         export_df["date"] = pd.to_datetime(export_df["date"]).dt.strftime("%Y-%m-%d")
         csv_bytes, csv_mime, csv_ext = export_dataframe(export_df, "CSV")
@@ -380,6 +396,7 @@ else:
             file_name=f"sarima_forecast_{safe_loc}_{res_parameter}.{csv_ext}",
             mime=csv_mime,
             key="sarima_download_forecast",
+            width="stretch",
         )
         ui.caption(f"Values in {res_unit}; confidence bounds are the model's 95% prediction interval for each future monthly mean.")
 
@@ -392,6 +409,7 @@ else:
         width_last = float(res_forecast["upper_95"].iloc[-1] - res_forecast["lower_95"].iloc[-1])
         hist_last = float(res_history.iloc[-1])
         change_pct = (mean_val - hist_last) / abs(hist_last) * 100 if abs(hist_last) > 1e-9 else float("nan")
+        change_label = f"{change_pct:+.1f}%" if np.isfinite(change_pct) else "—"
         with st.container(border=True):
             st.markdown("**Forecast at a glance**")
             st.markdown(
@@ -399,7 +417,7 @@ else:
                 - Last observed monthly mean: **{hist_last:.2f} {res_unit}** ({result['history_end']:%b %Y})
                 - First forecast month: **{first_val:.2f} {res_unit}** ({res_forecast['date'].iloc[0]:%b %Y})
                 - Final forecast month: **{last_val:.2f} {res_unit}** ({res_forecast['date'].iloc[-1]:%b %Y})
-                - Mean of forecast horizon: **{mean_val:.2f} {res_unit}** ({change_pct:+.1f}% vs last observed month)
+                - Mean of forecast horizon: **{mean_val:.2f} {res_unit}** ({change_label} vs last observed month)
                 - 95% interval width: **{width_first:.2f} → {width_last:.2f} {res_unit}** from first to final horizon month
                 """
             )

@@ -117,7 +117,7 @@ def _normalise_columns(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
+@st.cache_data(ttl=3600, show_spinner="Loading validated wind dataset…")
 def load_wind_data(file_path: Optional[str] = None) -> pd.DataFrame:
     """Load and validate the daily wind dataset.
 
@@ -153,13 +153,11 @@ def load_wind_data(file_path: Optional[str] = None) -> pd.DataFrame:
                 series = series.where(series > 0)
             elif col.startswith("wind_direction_"):
                 series = series.where(series >= 0) % 360
-            df[col] = series
+            df[col] = series.astype("float32")
 
     # Rebuild stable date parts from the parsed date (avoids stale CSV columns).
-    df["year"] = df["date"].dt.year.astype("Int64")
+    df["year"] = df["date"].dt.year.astype("int16")
     df["month"] = df["date"].dt.month.astype("int8")
-    df["day"] = df["date"].dt.day.astype("int8")
-    df["month_name"] = df["date"].dt.strftime("%B")
     month_to_season = {
         12: "Winter", 1: "Winter", 2: "Winter",
         3: "Spring", 4: "Spring", 5: "Spring",
@@ -182,12 +180,20 @@ def load_wind_data(file_path: Optional[str] = None) -> pd.DataFrame:
         class_col = f"wind_resource_class_{height}"
         status_col = f"turbine_operational_{height}"
         if pd_col not in df.columns and "air_density" in df.columns:
-            df[pd_col] = 0.5 * df["air_density"] * (df[speed_col] ** 3)
+            df[pd_col] = (0.5 * df["air_density"] * (df[speed_col] ** 3)).astype("float32")
         if class_col not in df.columns and pd_col in df.columns:
             df[class_col] = classify_wind_resource_array(df[speed_col].to_numpy(), df[pd_col].to_numpy())
         if status_col not in df.columns:
             df[status_col] = turbine_status_array(df[speed_col].to_numpy())
+        if class_col in df.columns:
+            df[class_col] = pd.Categorical(df[class_col], categories=RESOURCE_ORDER)
+        if status_col in df.columns:
+            df[status_col] = pd.Categorical(df[status_col], categories=TURBINE_STATUS_ORDER)
 
+    df["location"] = df["location"].astype("category")
+    df["season"] = pd.Categorical(
+        df["season"], categories=["Winter", "Spring", "Summer", "Autumn"]
+    )
     df = df.sort_values(["location", "date"], kind="mergesort").reset_index(drop=True)
     df.attrs["source_path"] = str(path)
     return df

@@ -83,7 +83,7 @@ with st.sidebar:
     )
     period_choice = st.selectbox(
         "Analysis period",
-        ["All available years (annual average)"] + [str(y) for y in sorted(years, reverse=True)],
+        ["All years (annual average)"] + [str(y) for y in sorted(years, reverse=True)],
         key="energy_period",
     )
 
@@ -116,7 +116,7 @@ if base_speed_col not in df.columns:
 
 filtered_base = df[df["location"].isin(selected_locations)]
 period_label = period_choice
-if period_choice != "All available years (annual average)":
+if period_choice != "All years (annual average)":
     filtered_base = filtered_base[filtered_base["year"] == int(period_choice)]
 
 if filtered_base.empty:
@@ -148,19 +148,20 @@ if not results:
 
 results_by_loc = {r["location"]: r for r in results}
 primary = results[0]
-first_res_days = primary["valid_days"]
 start_date = min(r["start_date"] for r in results)
 end_date = max(r["end_date"] for r in results)
 loss_factor = primary["loss_factor"]
 alpha = primary["alpha"]
 spec = TURBINE_SPECS[turbine_name]
+turbine_word = "turbine" if n_turbines == 1 else "turbines"
+location_word = "location" if len(results) == 1 else "locations"
 
 ui.hero(
     "Wind farm energy estimates",
     (
-        f"{n_turbines} × {turbine_name} turbine(s) extrapolated from {selected_height} measurements "
+        f"{n_turbines} × {turbine_name} {turbine_word} extrapolated from {selected_height} measurements "
         f"to {spec['hub_height_m']:.0f} m hub height · {period_label}. "
-        f"{len(results)} location(s) evaluated across {start_date:%d %b %Y} – {end_date:%d %b %Y}."
+        f"{len(results)} {location_word} evaluated across {start_date:%d %b %Y} – {end_date:%d %b %Y}."
     ),
     "Screening estimate · explicit assumptions",
 )
@@ -195,14 +196,15 @@ ui.caption(
     f"{primary['valid_days']:,} days analysed for {primary['location']} "
     f"({primary['start_date']:%d %b %Y} – {primary['end_date']:%d %b %Y})."
 )
-if len(results) == 1 and first_res_days < 365 and period_choice != "All available years (annual average)":
+short_periods = [r for r in results if r["valid_days"] < 365]
+if short_periods and period_choice != "All years (annual average)":
+    names = ", ".join(r["location"] for r in short_periods[:4])
     ui.note(
-        f"The selected period contains {first_res_days} days of valid data (less than a full year). "
-        "Annualised energy assumes the average output over those days continues for 8760 hours/year; interpret it with caution.",
+        f"The selected period has fewer than 365 days of data for {names} "
+        f"(as few as {min(r['valid_days'] for r in short_periods):,} days). "
+        "Annualised energy assumes the average output over the available days continues for 8760 hours/year; interpret it with caution.",
         warning=True,
     )
-
-months_short = [calendar.month_abbr[m] for m in range(1, 13)]
 
 tab_perf, tab_month, tab_curve, tab_method = st.tabs(
     ["Plant performance", "Monthly profile", "Power curve & inputs", "Methodology & export"]
@@ -215,22 +217,36 @@ with tab_perf:
         summary_rows.append(
             {
                 "Location": res["location"],
-                "Turbine": res["turbine_name"],
                 "Turbines": res["n_turbines"],
                 "Capacity (MW)": round(res["installed_capacity_mw"], 2),
-                "Measured height": f"{res['measurement_height_m']:.0f} m",
-                "Hub height": f"{res['hub_height_m']:.0f} m",
+                "Height meas→hub (m)": f"{res['measurement_height_m']:.0f} → {res['hub_height_m']:.0f}",
                 "Mean hub wind (m/s)": round(res["avg_hub_speed_ms"], 2),
                 "Average power (MW)": round(res["avg_power_mw"], 2),
                 "Capacity factor (%)": round(res["capacity_factor_pct"], 2),
                 "Annualised energy (MWh)": round(res["annual_energy_mwh"], 1),
                 "Full-load hours (h/yr)": round(res["equivalent_full_load_hours"], 1),
                 "Days analysed": res["valid_days"],
-                "Period": f"{res['start_date']:%Y-%m-%d} – {res['end_date']:%Y-%m-%d}",
+                "Period": f"{res['start_date']:%Y-%m-%d} → {res['end_date']:%Y-%m-%d}",
             }
         )
     summary_df = pd.DataFrame(summary_rows)
-    st.dataframe(summary_df, width="stretch", hide_index=True, key="energy_summary_table")
+    summary_config = {
+        "Location": st.column_config.TextColumn("Location", width="medium"),
+        "Height meas→hub (m)": st.column_config.TextColumn("Height meas→hub (m)", width="small"),
+        "Period": st.column_config.TextColumn("Period", width="medium"),
+        **{
+            c: st.column_config.NumberColumn(c, width="small")
+            for c in summary_df.columns
+            if c not in ("Location", "Height meas→hub (m)", "Period")
+        },
+    }
+    st.dataframe(
+        summary_df,
+        width="stretch",
+        hide_index=True,
+        column_config=summary_config,
+        key="energy_summary_table",
+    )
     ui.caption(
         "Capacity factor = mean farm power / installed capacity × 100%. Annualised energy = mean farm power × 8760 h. "
         "Full-load hours = annualised energy / installed capacity. All values reflect the sidebar configuration."
@@ -268,7 +284,14 @@ with tab_perf:
             )
         )
         if not daily_power.empty:
-            fig_hist.add_vline(x=float(daily_power.mean()), line=dict(color=ui.PALETTE["amber"], width=2, dash="dash"), annotation_text=f"Mean {daily_power.mean():.2f} MW", annotation_position="top")
+            mean_power = float(daily_power.mean())
+            fig_hist.add_vline(x=mean_power, line=dict(color=ui.PALETTE["amber"], width=2, dash="dash"))
+            fig_hist.add_annotation(
+                xref="paper", yref="paper", x=0.98, y=0.98, xanchor="right", yanchor="top", showarrow=False,
+                text=f"Mean {mean_power:.2f} MW",
+                font=dict(size=11, color="#e2e8f0"),
+                bgcolor="rgba(15,23,42,0.72)", bordercolor=ui.PALETTE["border"], borderpad=4,
+            )
         fig_hist.update_layout(xaxis_title="Farm power output (MW)", yaxis_title="Days")
         ui.style_figure(fig_hist, height=350, legend=False, hovermode="closest")
         ui.section_title("Distribution of daily farm power")
@@ -289,7 +312,7 @@ with tab_month:
         go.Bar(
             x=monthly["month_label"],
             y=monthly["avg_power_mw"],
-            name="Average farm power (MW)",
+            name="Farm power (MW)",
             marker=dict(color="rgba(45, 212, 191, 0.72)", line=dict(width=0)),
             hovertemplate="%{x}: %{y:.2f} MW<extra></extra>",
         ),
@@ -299,7 +322,7 @@ with tab_month:
         go.Scatter(
             x=monthly["month_label"],
             y=monthly["avg_speed_hub_ms"],
-            name="Mean hub-height wind speed (m/s)",
+            name="Hub wind (m/s)",
             mode="lines+markers",
             line=dict(color=ui.PALETTE["amber"], width=2.6),
             marker=dict(size=6),
@@ -310,16 +333,16 @@ with tab_month:
     fig_month.update_yaxes(title_text="Average farm power (MW)", secondary_y=False)
     fig_month.update_yaxes(title_text="Mean hub-height wind speed (m/s)", secondary_y=True, showgrid=False)
     fig_month.update_xaxes(title_text="Month")
-    ui.style_figure(fig_month, height=420, legend=True, hovermode="x unified")
-    fig_month.update_yaxes(title_text="Average farm power (MW)", secondary_y=False)
-    fig_month.update_yaxes(title_text="Mean hub-height wind speed (m/s)", secondary_y=True, showgrid=False)
+    ui.style_figure(fig_month, height=400, legend=True, hovermode="x unified")
+    fig_month.update_yaxes(title_text="Average farm power (MW)", secondary_y=False, tickformat=".2f", nticks=6, title_standoff=8)
+    fig_month.update_yaxes(title_text="Mean hub-height wind speed (m/s)", secondary_y=True, showgrid=False, tickformat=".2f", nticks=6, title_standoff=8)
     ui.section_title(f"Monthly energy profile · {chosen_loc}")
     ui.plotly_chart(fig_month, key="energy_monthly_profile")
     ui.caption(
         f"{chosen_loc} · {chosen['turbine_name']} × {chosen['n_turbines']} · {chosen['valid_days']:,} days analysed. "
         "Monthly means are computed from daily output; missing months in a partial year are shown as zero."
     )
-    st.dataframe(
+    monthly_view = (
         monthly[["month_label", "days", "avg_speed_hub_ms", "avg_power_mw", "energy_mwh"]]
         .rename(columns={
             "month_label": "Month",
@@ -328,11 +351,10 @@ with tab_month:
             "avg_power_mw": "Average power (MW)",
             "energy_mwh": "Energy in month (MWh)",
         })
-        .round(2),
-        width="stretch",
-        hide_index=True,
-        key="energy_monthly_table",
+        .round(2)
     )
+    monthly_view["Days"] = monthly_view["Days"].astype(int)
+    st.dataframe(monthly_view, width="stretch", hide_index=True, key="energy_monthly_table")
 
 with tab_curve:
     curve_col1, curve_col2 = st.columns([1.0, 1.0], gap="large")
@@ -392,7 +414,7 @@ with tab_curve:
         )
         fig_scatter.update_layout(xaxis_title="Hub-height wind speed (m/s)", yaxis_title="Farm power output (MW)")
         ui.style_figure(fig_scatter, height=380, legend=False, hovermode="closest")
-        ui.section_title(f"Daily speed–power relationship · {scatter_loc}")
+        ui.section_title(f"Speed vs power · {scatter_loc}")
         ui.plotly_chart(fig_scatter, key="energy_power_scatter")
         ui.caption(
             f"Up to 1,600 daily points sampled deterministically from {scatter_loc}; each point uses the configured height extrapolation, "
@@ -418,8 +440,8 @@ with tab_method:
         This follows the common density-normalisation approach used for power-curve comparison; this dashboard
         remains a screening approximation rather than an IEC power-performance test.
 
-        **Simplified power curve.** For `{turbine_name}` ({spec['rated_power_kw']/1000:.1f} MW,
-        hub height {spec['hub_height_m']:.0f} m):
+        **Simplified power curve.** For a {spec['rated_power_kw']/1000:.1f} MW turbine
+        (selected model: {turbine_name}, hub height {spec['hub_height_m']:.0f} m):
         - `P = 0` when `v_eff < {spec['cut_in_ms']:g} m/s` (below cut-in) or `v_eff ≥ {spec['cut_out_ms']:g} m/s` (cut-out);
         - between cut-in and {spec['rated_speed_ms']:g} m/s: `P = P_rated × (v_eff³ − v_in³) / (v_rated³ − v_in³)`;
         - between {spec['rated_speed_ms']:g} and {spec['cut_out_ms']:g} m/s: `P = P_rated`.
@@ -443,9 +465,16 @@ with tab_method:
     )
 
     ui.section_title("Export results")
-    dl_cols = st.columns(3)
+    if len(results) > 1:
+        chosen_export_loc = st.selectbox("Location for monthly export", [r["location"] for r in results], key="energy_export_loc")
+    else:
+        chosen_export_loc = results[0]["location"]
+    summary_bytes, summary_mime, summary_ext = export_dataframe(summary_df, "CSV")
+    monthly_export = results_by_loc[chosen_export_loc]["monthly"].copy()
+    monthly_export["month_name"] = [calendar.month_name[int(m)] for m in monthly_export["month"]]
+    monthly_bytes, monthly_mime, monthly_ext = export_dataframe(monthly_export, "CSV")
+    dl_cols = st.columns(2)
     with dl_cols[0]:
-        summary_bytes, summary_mime, summary_ext = export_dataframe(summary_df, "CSV")
         st.download_button(
             "Download location summary (CSV)",
             data=summary_bytes,
@@ -455,13 +484,6 @@ with tab_method:
             width="stretch",
         )
     with dl_cols[1]:
-        if len(results) > 1:
-            chosen_export_loc = st.selectbox("Location for monthly export", [r["location"] for r in results], key="energy_export_loc")
-        else:
-            chosen_export_loc = results[0]["location"]
-        monthly_export = results_by_loc[chosen_export_loc]["monthly"].copy()
-        monthly_export["month_name"] = [calendar.month_name[int(m)] for m in monthly_export["month"]]
-        monthly_bytes, monthly_mime, monthly_ext = export_dataframe(monthly_export, "CSV")
         st.download_button(
             "Download monthly profile (CSV)",
             data=monthly_bytes,
@@ -470,7 +492,6 @@ with tab_method:
             key="energy_download_monthly",
             width="stretch",
         )
-    with dl_cols[2]:
-        st.caption("Summary includes selected turbine, loss assumptions, capacity factor, annualised energy and days analysed. Monthly CSV includes all 12 calendar months.")
+    ui.caption("Summary includes selected turbine, loss assumptions, capacity factor, annualised energy and days analysed. Monthly CSV includes all 12 calendar months.")
 
 ui.render_footer("NASA POWER daily data · Energy Production")
