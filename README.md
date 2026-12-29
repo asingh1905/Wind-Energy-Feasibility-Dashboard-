@@ -1,5 +1,7 @@
 # Wind Energy Feasibility Dashboard
 
+> **Concept:** An interactive Streamlit dashboard for screening wind-energy resources and fitting SARIMA monthly forecasts across 127 Indian locations using 2014–2025 NASA POWER daily data.
+
 An interactive Streamlit dashboard for exploring wind resources at Indian locations, estimating screening-level wind-farm energy output, and fitting monthly wind forecasts. It uses NASA POWER daily data for 127 locations from January 2014 to August 2025.
 
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
